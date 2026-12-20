@@ -23,6 +23,19 @@ import {
 import { FaMusic, FaSpotify, FaPlay, FaPause, FaStepBackward, FaStepForward } from "react-icons/fa";
 import { QRCodeSVG } from "qrcode.react";
 
+const deckifyIcon = (
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1em" height="1em" aria-hidden="true">
+    <g fill="none" stroke="#13DE9A" transform="matrix(1 0 -.085 1 5.44 0)">
+      <path strokeWidth="18" d="M15 20H61a44 44 0 0 1 0 88H15"/>
+      <g strokeLinecap="round">
+        <path strokeWidth="14" d="M22 46Q50 39 78 52"/>
+        <path strokeWidth="13" d="M22 67Q46 60 69 72"/>
+        <path strokeWidth="12" d="M22 87Q39 81 56 89"/>
+      </g>
+    </g>
+  </svg>
+);
+
 const backendStart = callable<[], { ok: boolean; error?: string; pid?: number }>("start_librespot");
 const backendStop = callable<[], { ok: boolean }>("stop_librespot");
 const backendGetStatus = callable<[], {
@@ -185,7 +198,7 @@ const Content: FC = () => {
           title: "Deckify",
           body: payload.error,
           duration: 5000,
-          icon: <FaMusic />,
+          icon: deckifyIcon,
         });
       }
     };
@@ -301,7 +314,7 @@ const handleToggle = useCallback(async (checked: boolean) => {
           title: "Deckify",
           body: result.error ?? "Failed to start OAuth",
           duration: 5000,
-          icon: <FaMusic />,
+          icon: deckifyIcon,
         });
       }
     } catch {
@@ -329,7 +342,7 @@ const handleToggle = useCallback(async (checked: boolean) => {
         title: "Deckify",
         body: result.error ?? "Playback control failed",
         duration: 3000,
-        icon: <FaMusic />,
+        icon: deckifyIcon,
       });
     }
   }, []);
@@ -355,7 +368,7 @@ const handleToggle = useCallback(async (checked: boolean) => {
   const handleTransferPlayback = useCallback(async (opt: { data: string; label: string }) => {
     const result = await backendTransferPlayback(opt.data);
     if (!result.ok) {
-      toaster.toast({ title: "Deckify", body: result.error ?? "Transfer failed", duration: 3000, icon: <FaMusic /> });
+      toaster.toast({ title: "Deckify", body: result.error ?? "Transfer failed", duration: 3000, icon: deckifyIcon });
     } else {
       activeDeviceIdRef.current = opt.data;
       setTimeout(() => handleRefreshDevices(), 1000);
@@ -637,7 +650,7 @@ export default definePlugin(() => {
     name: "Deckify",
     titleView: <div className={staticClasses.Title}>Deckify</div>,
     content: <Content />,
-    icon: <FaMusic />,
+    icon: deckifyIcon,
     onDismount() {
       console.log("Deckify dismounting");
     },

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024" role="img" aria-label="Deckify">
+  <g fill="none" stroke="#13DE9A" transform="matrix(1 0 -.085 1 5.44 0)">
+    <path stroke-width="18" d="M15 20H61a44 44 0 0 1 0 88H15"/>
+    <g stroke-linecap="round">
+      <path stroke-width="14" d="M22 46Q50 39 78 52"/>
+      <path stroke-width="13" d="M22 67Q46 60 69 72"/>
+      <path stroke-width="12" d="M22 87Q39 81 56 89"/>
+    </g>
+  </g>
+</svg>
