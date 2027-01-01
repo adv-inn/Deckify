@@ -67,6 +67,8 @@ class AudioRefusalTests(EngineCase):
 class SupervisionTests(EngineCase):
     def setUp(self):
         super().setUp()
+        Path(main.ENGINE_LOG_FILE).write_bytes(b"")
+        Path(main.LIBRESPOT_CREDENTIALS).write_text("{}")
         self.reachable = self.enterContext(
             patch.object(main, "_spotify_reachable", AsyncMock(return_value=True)))
         self.spawn = self.enterContext(patch.object(self.plugin, "_spawn_engine"))
@@ -80,6 +82,14 @@ class SupervisionTests(EngineCase):
         self.assertEqual([call.args[0] for call in self.sleep.await_args_list], [2, 4, 8, 16, 30])
         self.assertEqual(self.plugin._engine_state, "failed")
         self.assertIn("librespot keeps stopping (code 1)", self.plugin._engine_error)
+        self.assertTrue(Path(main.LIBRESPOT_CREDENTIALS).exists())
+
+    async def test_a_refused_login_is_dropped_so_that_the_device_can_be_connected_again(self):
+        Path(main.ENGINE_LOG_FILE).write_bytes(b"Permission denied { Login failed with reason: Bad credentials }\n")
+        self.watch.side_effect = [1, main.AudioRefused]
+        await self.plugin._run_engine()
+        self.assertEqual(self.spawn.call_count, 2)
+        self.assertFalse(Path(main.LIBRESPOT_CREDENTIALS).exists())
 
     async def test_waking_up_restarts_without_counting_as_a_crash(self):
         self.watch.side_effect = [None] * 10 + [main.AudioRefused]

@@ -355,16 +355,20 @@ def _engine_command(engine: str, device_name: str, bitrate: int) -> list[str]:
     ]
 
 
+def _engine_log_tail() -> bytes:
+    with open(ENGINE_LOG_FILE, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 8192))
+        return f.read()
+
+
 def _audio_refused() -> bool:
     """True once librespot was refused two audio keys without loading a track in between.
 
     One refusal can be a passing rate limit. After two, librespot would only
     keep skipping through the whole queue in silence.
     """
-    with open(ENGINE_LOG_FILE, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        f.seek(max(0, f.tell() - 8192))
-        since_last_track = f.read().rpartition(b" ms) loaded")[2]
+    since_last_track = _engine_log_tail().rpartition(b" ms) loaded")[2]
     return since_last_track.count(b"error audio key") >= 2
 
 
@@ -1240,6 +1244,8 @@ class Plugin:
                 if exit_code == SOLOIST_EXPIRED and self._engine == "soloist":
                     await self._set_engine_state("installing")
                     await _exec(_install_soloist, timeout=300)
+                if self._engine == "librespot" and b"Login failed with reason: Bad credentials" in _engine_log_tail():
+                    self._forget_login()
                 await self._set_engine_state("starting")
                 await asyncio.sleep(min(2 ** failures, 30))
         except AudioRefused:
@@ -1289,6 +1295,12 @@ class Plugin:
             if not self._pa_volume_boosted:
                 await self._boost_pa_volume()
         await self._set_engine_state("ready" if paired else "pairing")
+
+    def _forget_login(self):
+        """Drop a login that Spotify no longer accepts, so that this device can be connected again."""
+        decky.logger.warning("Spotify refused librespot's login")
+        if os.path.isfile(LIBRESPOT_CREDENTIALS):
+            os.remove(LIBRESPOT_CREDENTIALS)
 
     async def _kill_engine(self):
         proc, self._process = self._process, None
