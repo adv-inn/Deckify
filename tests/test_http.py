@@ -70,14 +70,27 @@ class SetupPageTests(HttpCase):
         self.assertIn("access_denied", page)
         self.assertEqual((await self.get("/"))[0], 200)
 
-    async def test_successful_login_explains_the_remaining_pairing_step(self):
+    async def log_in(self, pairing):
+        """Finish the login while this device is not paired yet, and return the page that the phone shows then."""
         self.plugin._engine_state = "pairing"
         with patch.object(main, "_spotify_token_request", return_value={"access_token": "a", "refresh_token": "r"}), \
-                patch.object(self.plugin, "_start_api_poll"):
+                patch.object(self.plugin, "_start_api_poll"), \
+                patch.object(self.plugin, "start_pairing", AsyncMock(return_value=pairing)):
             status, page = await self.get("/callback?code=login-code")
         self.assertEqual(status, 200)
-        self.assertIn("choose <strong>Mum&#x27;s &lt;Deck&gt;</strong>", page)
         self.assertEqual(self.plugin._settings["access_token"], "a")
+        return page
+
+    async def test_successful_login_leads_on_to_connecting_this_device(self):
+        page = await self.log_in({"ok": True, "landing_url": "https://spotify.com/pair?code=A&b"})
+        self.assertIn('href="https://spotify.com/pair?code=A&amp;b"', page)
+
+    async def test_the_spotify_app_remains_the_way_to_pair_without_such_an_address(self):
+        for engine, pairing in {"librespot": {"ok": False, "error": "offline"}, "soloist": None}.items():
+            with self.subTest(engine=engine):
+                self.plugin._settings["engine"] = engine
+                self.plugin._setup_server = await self.serve(self.plugin._handle_setup_request)
+                self.assertIn("choose <strong>Mum&#x27;s &lt;Deck&gt;</strong>", await self.log_in(pairing))
 
     async def test_malformed_soloist_keys_are_rejected(self):
         for body in ["", "api_key=", "api_key=+++", "api_key=two+words", "api_key=%E5%AF%86", "api_key=" + "k" * 4097]:
