@@ -1,0 +1,29 @@
+name: Close unanswered issues
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  close:
+    name: Close issues nobody replied to
+    runs-on: ubuntu-latest
+    steps:
+      # The label opts an issue in. It stays open as long as the last comment is not ours.
+      - name: Close issues whose reply is 30 days overdue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          NUMBERS=$(gh issue list --label "waiting for reply" --json number,comments --jq '
+            .[] | select(.comments[-1]
+              | (.authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR"))
+              and (.createdAt | fromdate) < now - 30 * 24 * 60 * 60
+            ) | .number')
+          for NUMBER in $NUMBERS; do
+            gh issue close "$NUMBER" --comment "Closing this because nobody has replied for a month. If it still happens with the latest version, leave a comment here and we will open it again."
+          done
