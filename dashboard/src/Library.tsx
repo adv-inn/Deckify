@@ -1,6 +1,7 @@
 import { FaArrowLeft, FaPlay } from "react-icons/fa";
 import type { Item, Tile } from "./api";
 import { Art, countSongs, ListContent, Placeholders, Rows, Tiles } from "./lists";
+import NewRelease from "./NewRelease";
 import { usePlayback } from "./playback";
 import { navigate, useRoute, type ListView, type Route, type TileKind } from "./route";
 import { Results, SearchBox } from "./Search";
@@ -161,6 +162,7 @@ export default function Library({ authenticated, notice }: { authenticated: bool
         </div>
       </div>
       {notice && <p className="mb-4 rounded bg-slab px-4 py-3">{notice}</p>}
+      <NewRelease />
       {authenticated ? (
         <View route={route} />
       ) : (
