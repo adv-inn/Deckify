@@ -96,21 +96,30 @@ jobs:
           echo "## What's Changed" > notes.md
           echo "" >> notes.md
 
+          # The GitHub account behind a commit, or the name in git if there is none
+          author_of() {
+            local login
+            login=$(gh api "repos/$GITHUB_REPOSITORY/commits/$1" --jq .author.login 2>/dev/null) || login=""
+            if [ -n "$login" ]; then echo "@$login"; else git log -1 --format='%an' "$1"; fi
+          }
+
           # Categorize commits
+          AUTHORS=""
           FIXES=""
           FEATURES=""
           OTHER=""
           while IFS= read -r line; do
             HASH=$(echo "$line" | cut -d' ' -f1)
             MSG=$(echo "$line" | cut -d' ' -f2-)
-            AUTHOR=$(git log -1 --format='%an' "$HASH")
-            ENTRY="- ${MSG} (\`${HASH}\`) — @${AUTHOR}"
+            AUTHOR=$(author_of "$HASH")
+            AUTHORS="${AUTHORS}- ${AUTHOR}"$'\n'
+            ENTRY="- ${MSG} (\`${HASH}\`) — ${AUTHOR}"
             case "$MSG" in
               Fix*|fix*|Drop*|Strip*|Bypass*|Surface*) FIXES="${FIXES}${ENTRY}"$'\n' ;;
               Add*|add*|Boost*|Implement*) FEATURES="${FEATURES}${ENTRY}"$'\n' ;;
               *) OTHER="${OTHER}${ENTRY}"$'\n' ;;
             esac
-          done < <(git log --pretty=format:"%h %s" "${PREV_TAG}..${TAG}")
+          done < <(git log --format="%h %s" "${PREV_TAG}..${TAG}")
 
           if [ -n "$FEATURES" ]; then
             echo "### New Features" >> notes.md
@@ -129,12 +138,12 @@ jobs:
           ISSUES=""
           while IFS= read -r hash; do
             for NUM in $(git log -1 --format='%B' "$hash" | grep -oiE '(fix(es)?|close[sd]?) #[0-9]+' | grep -oE '[0-9]+'); do
-              ISSUE_LINE=$(gh issue view "$NUM" --json title,author --jq '"- #'"$NUM"' \(.title) — @\(.author.login)"' 2>/dev/null)
+              ISSUE_LINE=$(gh issue view "$NUM" --json title,author --jq '"- #'"$NUM"' \(.title) — @\(.author.login)"' 2>/dev/null || true)
               if [ -n "$ISSUE_LINE" ]; then
                 ISSUES="${ISSUES}${ISSUE_LINE}"$'\n'
               fi
             done
-          done < <(git log --pretty=format:"%h" "${PREV_TAG}..${TAG}")
+          done < <(git log --format="%h" "${PREV_TAG}..${TAG}")
           if [ -n "$ISSUES" ]; then
             ISSUES=$(echo "$ISSUES" | sort -u)
             echo "## Issues Closed" >> notes.md
@@ -142,12 +151,21 @@ jobs:
             echo "" >> notes.md
           fi
 
+          # The dashboard sends people here to update
+          cat >> notes.md <<'EOF'
+          ## Update
+
+          Run the installer to update while keeping your settings and saved login data:
+
+          ```sh
+          curl -fsSL https://deckify.advinn.co/install.sh | sh
+          ```
+
+          EOF
+
           # Contributors
           echo "## Contributors" >> notes.md
-          git log --pretty=format:"%an" "${PREV_TAG}..${TAG}" | sort -u | while read -r name; do
-            echo "- @${name}" >> notes.md
-          done
-          echo "" >> notes.md
+          echo "$AUTHORS" | sort -u >> notes.md
 
       - name: Download librespot
         uses: actions/download-artifact@v4
