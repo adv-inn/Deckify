@@ -1,196 +1,113 @@
-async function jsonOrThrow<T>(res: Response): Promise<T> {
-  if (!res.ok) throw new Error(`API error: ${res.status}`);
-  return res.json();
-}
+export type EngineState =
+  | "off"
+  | "starting"
+  | "offline"
+  | "installing"
+  | "pairing"
+  | "ready"
+  | "refused"
+  | "failed";
 
-export interface TrackMeta {
-  track_id: string;
-  name: string;
-  artist: string;
-  album: string;
-  artwork_url: string | null;
-  duration_ms: number;
-}
-
-export interface StatusResponse {
+export interface Status {
   authenticated: boolean;
-  librespot_running: boolean;
-  play_state: string | null;
-  track: TrackMeta | null;
+  engine: {
+    engine: "librespot" | "soloist";
+    state: EngineState;
+    error: string | null;
+    device_name: string;
+  };
+  track: {
+    track_id: string;
+    name: string;
+    artist: string;
+    album: string;
+    artwork_url: string | null;
+    duration_ms: number;
+  } | null;
   position_ms: number;
   is_playing: boolean;
   volume: number | null;
+  received_at: number;
 }
 
-export async function fetchStatus(): Promise<StatusResponse> {
-  const res = await fetch("/api/status");
-  return jsonOrThrow(res);
+/** Something to play: a whole album, playlist or show, or one of its items. */
+export interface Target {
+  context_uri: string;
+  uri?: string;
 }
 
-export async function controlPlayback(action: string): Promise<{ ok: boolean; error?: string }> {
-  const res = await fetch(`/api/control?action=${encodeURIComponent(action)}`, { method: "POST" });
-  return jsonOrThrow(res);
-}
-
-export async function setVolume(value: number): Promise<{ ok: boolean; error?: string }> {
-  const res = await fetch(`/api/volume?value=${encodeURIComponent(value)}`, { method: "POST" });
-  return jsonOrThrow(res);
-}
-
-// ── Playlist types & API ─────────────────────────────────────
-
-export interface Playlist {
+/** A song or a podcast episode. */
+export interface Item extends Target {
   id: string;
   name: string;
-  image_url: string | null;
-  track_count: number;
-  owner_id: string;
-}
-
-export interface PlaylistTrack {
-  id: string | null;
-  name: string;
   artist: string;
-  album: string;
   uri: string;
   duration_ms: number;
   image_url: string | null;
 }
 
-export interface PlaylistsResponse {
-  ok: boolean;
-  playlists: Playlist[];
+/** A playlist, an album or an artist. */
+export interface Tile {
+  id: string;
+  name: string;
+  image_url: string | null;
+  uri?: string;
+  artist?: string;
+  track_count?: number;
+}
+
+export interface Page<T> {
+  items: T[];
   total: number;
-  offset: number;
-  error?: string;
+  next: number | string | null;
 }
 
-export interface TracksResponse {
-  ok: boolean;
-  tracks: PlaylistTrack[];
-  total: number;
-  offset: number;
-  error?: string;
+export interface SearchResult {
+  tracks: Item[];
+  artists: Tile[];
+  albums: Tile[];
+  playlists: Tile[];
 }
 
-export async function fetchPlaylists(offset = 0): Promise<PlaylistsResponse> {
-  const res = await fetch(`/api/playlists?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-export async function fetchPlaylistTracks(id: string, offset = 0): Promise<TracksResponse> {
-  const res = await fetch(`/api/playlists/${encodeURIComponent(id)}/tracks?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-export async function playInContext(contextUri: string, offsetUri: string): Promise<{ ok: boolean; error?: string }> {
-  const res = await fetch("/api/play", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ context_uri: contextUri, offset_uri: offsetUri }),
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init).catch(() => {
+    throw new Error("Deckify is not responding.");
   });
-  return jsonOrThrow(res);
+  const body = await response.json();
+  if (!response.ok || body.ok === false) throw new Error(body.error);
+  return body;
 }
 
-export async function playUris(uris: string[], position = 0): Promise<{ ok: boolean; error?: string }> {
-  const res = await fetch("/api/play", {
+export async function fetchStatus(): Promise<Status> {
+  const status = await request<Status>("/api/status");
+  return { ...status, received_at: Date.now() };
+}
+
+/** Where the track is at a given time. It keeps moving between two status updates. */
+export function positionAt(status: Status, now: number): number {
+  const moved = status.is_playing ? Math.max(0, now - status.received_at) : 0;
+  return Math.min(status.position_ms + moved, status.track?.duration_ms ?? 0);
+}
+
+export function control(action: "play" | "pause" | "next" | "previous") {
+  return request(`/api/control?action=${action}`, { method: "POST" });
+}
+
+export function setVolume(value: number) {
+  return request(`/api/volume?value=${value}`, { method: "POST" });
+}
+
+export function play({ context_uri, uri }: Target) {
+  return request("/api/play", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uris, position }),
+    body: JSON.stringify({ context_uri, offset_uri: uri }),
   });
-  return jsonOrThrow(res);
 }
 
-// ── Library types & API ──────────────────────────────────────
-
-export interface Artist {
-  id: string;
-  name: string;
-  image_url: string | null;
+export function fetchPage<T>(path: string, offset?: Page<T>["next"]) {
+  return request<Page<T>>(offset ? `${path}?offset=${offset}` : path);
 }
 
-export interface Episode {
-  id: string;
-  name: string;
-  show_name: string;
-  uri: string;
-  duration_ms: number;
-  image_url: string | null;
-}
-
-export interface ArtistsResponse {
-  ok: boolean;
-  artists: Artist[];
-  error?: string;
-}
-
-export interface EpisodesResponse {
-  ok: boolean;
-  episodes: Episode[];
-  total: number;
-  offset: number;
-  error?: string;
-}
-
-export interface Album {
-  id: string;
-  name: string;
-  artist: string;
-  image_url: string | null;
-  track_count: number;
-  uri: string;
-}
-
-export interface AlbumsResponse {
-  ok: boolean;
-  albums: Album[];
-  total: number;
-  offset: number;
-  error?: string;
-}
-
-export async function fetchLikedTracks(offset = 0): Promise<TracksResponse> {
-  const res = await fetch(`/api/liked-tracks?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-export async function fetchSavedEpisodes(offset = 0): Promise<EpisodesResponse> {
-  const res = await fetch(`/api/episodes?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-export async function fetchFollowedArtists(): Promise<ArtistsResponse> {
-  const res = await fetch("/api/artists");
-  return jsonOrThrow(res);
-}
-
-export async function fetchSavedAlbums(offset = 0): Promise<AlbumsResponse> {
-  const res = await fetch(`/api/albums?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-export async function fetchAlbumTracks(id: string, offset = 0): Promise<TracksResponse> {
-  const res = await fetch(`/api/albums/${encodeURIComponent(id)}/tracks?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-export async function fetchArtistAlbums(id: string, offset = 0): Promise<AlbumsResponse> {
-  const res = await fetch(`/api/artists/${encodeURIComponent(id)}/albums?offset=${offset}`);
-  return jsonOrThrow(res);
-}
-
-// ── Search API ───────────────────────────────────────────────
-
-export interface SearchResponse {
-  ok: boolean;
-  tracks: PlaylistTrack[];
-  artists: Artist[];
-  albums: Album[];
-  playlists: Playlist[];
-  error?: string;
-}
-
-export async function searchSpotify(q: string, offset = 0): Promise<SearchResponse> {
-  const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&offset=${offset}`);
-  return jsonOrThrow(res);
+export function search(query: string) {
+  return request<SearchResult>(`/api/search?q=${encodeURIComponent(query)}`);
 }

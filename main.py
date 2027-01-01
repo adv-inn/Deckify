@@ -4,9 +4,12 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
+import signal
 import socket
 import ssl
 import subprocess
+import tarfile
 import time
 import urllib.parse
 import urllib.request
@@ -22,7 +25,28 @@ os.environ.pop("LD_LIBRARY_PATH", None)
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 LIBRESPOT_BIN = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "librespot")
 CACHE_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache")
-LIBRESPOT_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "librespot.pid")
+LIBRESPOT_CREDENTIALS = os.path.join(CACHE_DIR, "credentials.json")
+
+# Spotify Soloist, the official headless client. Its terms forbid redistribution,
+# so it is downloaded from Spotify when the user sets it up.
+SOLOIST_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
+SOLOIST_DIR = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "soloist")
+SOLOIST_BIN = os.path.join(SOLOIST_DIR, "soloist")
+SOLOIST_DATA_DIR = os.path.join(SOLOIST_DIR, "data")
+SOLOIST_CACHE_DIR = os.path.join(SOLOIST_DIR, "cache")
+SOLOIST_CACHE_MB = 1024
+SOLOIST_EXPIRED = 10  # exit code: builds stop working 90 days after their build date
+SOLOIST_CTL_UNREACHABLE = 2  # exit code: Soloist is still starting
+
+ENGINE_NAMES = {"librespot": "librespot", "soloist": "Soloist"}
+ENGINE_LOG_FILE = os.path.join(decky.DECKY_PLUGIN_LOG_DIR, "engine.log")
+# Named after librespot so that an update can still stop the previous version's process.
+ENGINE_PID_FILE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "librespot.pid")
+ENGINE_MAX_RESTARTS = 5
+ENGINE_STABLE_SECONDS = 60
+ENGINE_TICK_SECONDS = 3
+SUSPEND_GAP_SECONDS = 30  # a tick taking this long means the system was asleep
+
 SSL_CERT = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cert.pem")
 SSL_KEY = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "key.pem")
 
@@ -32,8 +56,9 @@ DEFAULT_SETTINGS = {
     "spotify_client_id": "",
 }
 
-# PulseAudio socket for root processes (deck user UID 1000)
-PULSE_SERVER = "unix:/run/user/1000/pulse/native"
+# Audio sockets of the deck user (UID 1000), which the plugin's environment lacks
+USER_RUNTIME_DIR = "/run/user/1000"
+PULSE_SERVER = f"unix:{USER_RUNTIME_DIR}/pulse/native"
 
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -44,6 +69,43 @@ OAUTH_SERVER_PORT = 39281
 DASHBOARD_PORT = 39282
 DASHBOARD_DIR = os.path.join(decky.DECKY_PLUGIN_DIR, "dashboard", "dist")
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_BODY_BYTES = 64 * 1024
+
+# Pages shown on the phone during setup
+PAGE_LOGO = (
+    '<svg viewBox="0 0 128 128" aria-hidden="true"><g fill="none" stroke="#13de9a" '
+    'transform="matrix(1 0 -.085 1 5.44 0)"><path stroke-width="18" d="M15 20H61a44 44 0 0 1 0 88H15"/>'
+    '<g stroke-linecap="round"><path stroke-width="14" d="M22 46Q50 39 78 52"/>'
+    '<path stroke-width="13" d="M22 67Q46 60 69 72"/><path stroke-width="12" d="M22 87Q39 81 56 89"/></g></g></svg>'
+)
+PAGE_STYLE = """
+* { box-sizing: border-box }
+body { margin: 0; background: #0a3a2b; color: #eafbf3; font: 17px/1.5 system-ui, sans-serif }
+main { max-width: 30rem; margin: 0 auto; padding: 2rem 1.5rem 3rem }
+svg { display: block; width: 3.5rem }
+h1 { margin: 1.25rem 0 1rem; font-size: 2rem; line-height: 1.15; letter-spacing: -.02em }
+p { margin: 0 0 1rem }
+ol { margin: 0 0 1.5rem; padding-left: 1.5rem }
+li { margin-bottom: 1.25rem; padding-left: .25rem }
+a { color: #13de9a }
+code, input { display: block; width: 100%; margin-top: .5rem; padding: .875rem; border: 0; border-radius: 4px; font: inherit }
+code { background: #06271c; font-size: 14px; overflow-wrap: anywhere; -webkit-user-select: all; user-select: all }
+input { background: #eafbf3; color: #06271c }
+button { width: 100%; padding: 1rem; border: 0; border-radius: 4px; background: #13de9a; color: #06271c; font: inherit; font-weight: 700 }
+:focus-visible { outline: 3px solid #fff; outline-offset: 2px }
+.error { padding: .875rem; border-radius: 4px; background: #ffdcd5; color: #5c1206 }
+"""
+SOLOIST_FORM = """
+<p>Soloist is Spotify's own player. It gives you sound when Spotify refuses to send music to librespot.</p>
+<form action="/soloist" method="post">
+<ol>
+<li>Open the <a href="https://developer.spotify.com/dashboard/soloist" target="_blank">Soloist page on Spotify for Developers</a> and generate an API key. This needs Spotify Premium.</li>
+<li><label for="api_key">Paste the key here. It stays on your Deck.</label>
+<input id="api_key" name="api_key" required maxlength="4096" autocapitalize="off" autocomplete="off" spellcheck="false"></li>
+</ol>
+<button>Save key</button>
+</form>
+"""
 
 # SSL context for outgoing HTTPS requests (Spotify API).
 # Root environments on SteamOS may not find system CA certs automatically.
@@ -86,11 +148,43 @@ def _fetch_spotify_image(url: str) -> tuple[str, bytes]:
         return content_type, body
 
 
-def _image_url(images: list) -> str | None:
+def _image_url(images: list, width: int = 300) -> str | None:
+    """Local address of the smallest image that is at least this wide, or of the largest one."""
     if not images:
         return None
-    query = urllib.parse.urlencode({"url": images[0]["url"]})
+    wide_enough = [image for image in images if (image.get("width") or 0) >= width]
+    image = min(wide_enough, key=lambda image: image["width"], default=images[0])
+    query = urllib.parse.urlencode({"url": image["url"]})
     return f"http://127.0.0.1:{DASHBOARD_PORT}/api/image?{query}"
+
+
+def _next_offset(page: dict) -> int | None:
+    """Where the next page starts. Spotify can leave gaps, so counting the rows would drift."""
+    return page["offset"] + page["limit"] if page.get("next") else None
+
+
+def _track_item(track: dict, context_uri: str) -> dict:
+    """A playable row. It carries its context because librespot rejects bare track lists."""
+    album = track.get("album") or {}
+    return {
+        "id": track.get("id"),
+        "name": track.get("name", ""),
+        "artist": ", ".join(a["name"] for a in track.get("artists", [])),
+        "album": album.get("name", ""),
+        "uri": track.get("uri", ""),
+        "context_uri": context_uri,
+        "duration_ms": track.get("duration_ms", 0),
+        "image_url": _image_url(album.get("images") or []),
+    }
+
+
+def _page(title: str, body: str) -> str:
+    return (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{title} - Deckify</title><style>{PAGE_STYLE}</style></head>"
+        f"<body><main>{PAGE_LOGO}<h1>{title}</h1>{body}</main></body></html>"
+    )
 
 
 def _load_settings() -> dict:
@@ -203,13 +297,26 @@ def _spotify_api_request(endpoint: str, token: str, method: str = "GET", params:
             return None
 
 
-def _parse_spotify_error(e: urllib.error.HTTPError) -> str:
+def _parse_spotify_error(e: Exception) -> str:
     """Extract human-readable message from Spotify API error response."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return str(e)
     try:
         body = json.loads(e.read())
         return body.get("error", {}).get("message", f"Spotify API error: {e.code}")
     except Exception:
         return f"Spotify API error: {e.code}"
+
+
+async def _read_request(reader: asyncio.StreamReader) -> tuple[str, urllib.parse.SplitResult, bytes]:
+    """Read one HTTP request: method, target and the whole body, however it was split up."""
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+    request_line, *headers = head.decode("latin-1").split("\r\n")
+    method, target, _ = request_line.split(" ", 2)
+    fields = {name.lower(): value for name, _, value in (h.partition(":") for h in headers)}
+    length = min(int(fields.get("content-length", 0)), MAX_BODY_BYTES)
+    body = await asyncio.wait_for(reader.readexactly(length), timeout=10)
+    return method, urllib.parse.urlsplit(target), body
 
 
 async def _exec(fn, *args, timeout=10):
@@ -223,23 +330,113 @@ async def _exec(fn, *args, timeout=10):
         raise TimeoutError(f"Request timed out after {timeout}s")
 
 
+class AudioRefused(Exception):
+    """Spotify will not hand librespot the keys to play this account's music."""
+
+
+def _engine_command(engine: str, device_name: str, bitrate: int) -> list[str]:
+    if engine == "soloist":
+        return [
+            SOLOIST_BIN,
+            "--device-name", device_name,
+            "--integrator-name", "Deckify",
+            "--data-dir", SOLOIST_DATA_DIR,
+            "--cache-dir", SOLOIST_CACHE_DIR,
+            "--cache-size", str(SOLOIST_CACHE_MB),
+            "--ws", "127.0.0.1:0",
+        ]
+    return [
+        LIBRESPOT_BIN,
+        "--name", device_name,
+        "--device-type", "computer",
+        "--bitrate", str(bitrate),
+        "--backend", "pulseaudio",
+        "--system-cache", CACHE_DIR,
+    ]
+
+
+def _audio_refused() -> bool:
+    """True once librespot was refused two audio keys without loading a track in between.
+
+    One refusal can be a passing rate limit. After two, librespot would only
+    keep skipping through the whole queue in silence.
+    """
+    with open(ENGINE_LOG_FILE, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 8192))
+        since_last_track = f.read().rpartition(b" ms) loaded")[2]
+    return since_last_track.count(b"error audio key") >= 2
+
+
+def _install_soloist() -> None:
+    os.makedirs(SOLOIST_DIR, mode=0o700, exist_ok=True)
+    staged = f"{SOLOIST_BIN}.new"
+    with urllib.request.urlopen(SOLOIST_URL, timeout=30, context=_API_SSL_CTX) as response, \
+            tarfile.open(fileobj=response, mode="r|gz") as archive:
+        member = next((m for m in archive if os.path.basename(m.name) == "soloist" and m.isfile()), None)
+        if member is None:
+            raise RuntimeError("the download does not contain Soloist")
+        with archive.extractfile(member) as source, open(staged, "wb") as target:
+            shutil.copyfileobj(source, target)
+    os.chmod(staged, 0o755)
+    subprocess.run([staged, "--version"], check=True, capture_output=True, timeout=15)
+    os.replace(staged, SOLOIST_BIN)
+
+
+def _save_soloist_key(api_key: str) -> None:
+    """Hand the key to Soloist over stdin; command arguments are visible to every process."""
+    result = subprocess.run(
+        [SOLOIST_BIN, "setup-api-key", "--data-dir", SOLOIST_DATA_DIR],
+        input=f"{api_key}\n", capture_output=True, text=True, timeout=15,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Soloist rejected the API key")
+
+
+def _soloist_ready() -> bool:
+    return os.path.isfile(SOLOIST_BIN) and os.path.isdir(SOLOIST_DATA_DIR)
+
+
+async def _soloist_ctl(command: str) -> int:
+    """Send a command to the running Soloist. The exit code is 0 only if it is logged in."""
+    result = await _exec(lambda: subprocess.run(
+        [SOLOIST_BIN, "ctl", command, "--data-dir", SOLOIST_DATA_DIR],
+        capture_output=True, timeout=10,
+    ), timeout=12)
+    return result.returncode
+
+
+async def _spotify_reachable() -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection("api.spotify.com", 443), timeout=5)
+    except OSError:
+        return False
+    writer.close()
+    return True
+
+
 class Plugin:
     _process: subprocess.Popen | None = None
-    _monitor_task: asyncio.Task | None = None
+    _engine_task: asyncio.Task | None = None
+    _engine_state: str = "off"  # off | starting | offline | installing | pairing | ready | refused | failed
+    _engine_error: str | None = None
     _api_poll_task: asyncio.Task | None = None
     _settings: dict = {}
     _last_event: dict | None = None
+    _polled_at: float = 0
     # Dashboard server
     _dashboard_server: asyncio.Server | None = None
     _track_meta: dict | None = None
     # OAuth / Spotify API state
-    _oauth_server = None
+    _setup_server: asyncio.Server | None = None
     _pkce_verifier: str | None = None
     _oauth_redirect_uri: str | None = None
     _access_token: str | None = None
     _refresh_token: str | None = None
     _token_expires_at: float = 0
     _token_retry_at: float = 0
+    _user_id: str | None = None
+    _setup_task: asyncio.Task | None = None
     # Playback poll state
     _poll_play_state: str | None = None   # "playing" | "paused" | None
     _poll_track_id: str | None = None
@@ -247,16 +444,12 @@ class Plugin:
     _active_device: dict | None = None  # {id, name, type}
     # Token refresh lock (initialized in _main)
     _token_refresh_lock: asyncio.Lock | None = None
-    # Crash auto-restart state
-    _crash_timestamps: list = []
     _pa_volume_boosted: bool = False
-    _stable_start: float = 0
 
     # ── Lifecycle ──────────────────────────────────────────────
 
     async def _main(self):
         self._token_refresh_lock = asyncio.Lock()
-        self._crash_timestamps = []
         self._settings = _load_settings()
         # Restore persisted tokens
         self._access_token = self._settings.get("access_token")
@@ -268,23 +461,19 @@ class Plugin:
         await self._start_dashboard()
         if self._access_token:
             self._start_api_poll()
-        await self.start_librespot()
+        await self.start_engine()
 
     async def _unload(self):
         decky.logger.info("Deckify unloading")
-        await self._kill_librespot()
+        if self._setup_task:
+            self._setup_task.cancel()
+        await self.stop_engine()
         await self._stop_dashboard()
-        await self._stop_oauth_server()
+        await self._stop_setup_server()
         await self._stop_api_poll()
-        await self._stop_monitor()
 
     async def _uninstall(self):
-        decky.logger.info("Deckify uninstalling")
-        await self._kill_librespot()
-        await self._stop_dashboard()
-        await self._stop_oauth_server()
-        await self._stop_api_poll()
-        await self._stop_monitor()
+        await self._unload()
 
     async def _migration(self):
         decky.logger.info("Deckify migrating")
@@ -302,79 +491,43 @@ class Plugin:
 
     # ── Callable methods (frontend → backend) ─────────────────
 
-    async def start_librespot(self) -> dict:
-        if self._process and self._process.poll() is None:
-            return {"ok": True, "message": "already running"}
-
-        self._kill_stale_librespot()
-
-        if not os.path.isfile(LIBRESPOT_BIN):
-            msg = f"librespot binary not found at {LIBRESPOT_BIN}"
-            decky.logger.error(msg)
-            await decky.emit("librespot_status", {"running": False, "error": msg})
-            return {"ok": False, "error": msg}
-
-        os.makedirs(CACHE_DIR, exist_ok=True)
-
-        settings = self._settings
-        cmd = [
-            LIBRESPOT_BIN,
-            "--name", settings.get("device_name") or socket.gethostname(),
-            "--device-type", "computer",
-            "--bitrate", str(settings.get("bitrate", 320)),
-            "--backend", "pulseaudio",
-            "--system-cache", CACHE_DIR,
-        ]
-
-        env = os.environ.copy()
-        env["PULSE_SERVER"] = PULSE_SERVER
-
-        decky.logger.info("Starting librespot: %s", " ".join(cmd))
-        try:
-            self._process = subprocess.Popen(
-                cmd,
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception as e:
-            msg = f"Failed to start librespot: {e}"
-            decky.logger.error(msg)
-            await decky.emit("librespot_status", {"running": False, "error": msg})
-            return {"ok": False, "error": msg}
-
-        self._last_event = None
-        self._pa_volume_boosted = False
-        self._write_pid(self._process.pid)
-        self._start_monitor()
-        await decky.emit("librespot_status", {"running": True, "error": None})
-        decky.logger.info("librespot started, pid=%d", self._process.pid)
-        return {"ok": True, "pid": self._process.pid}
-
-    async def stop_librespot(self) -> dict:
-        await self._stop_monitor()
-        await self._kill_librespot()
-        self._last_event = None
-        await decky.emit("librespot_status", {"running": False, "error": None})
+    async def start_engine(self) -> dict:
+        if self._engine_task is None or self._engine_task.done():
+            await self._set_engine_state("starting")
+            self._engine_task = asyncio.create_task(self._run_engine())
         return {"ok": True}
 
+    async def stop_engine(self) -> dict:
+        task, self._engine_task = self._engine_task, None
+        if task:
+            task.cancel()
+        # Signal the engine before waiting for anything: when Decky 4 unloads a plugin,
+        # its event loop hangs at the first real await until the plugin is killed.
+        await self._kill_engine()
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+        await self._set_engine_state("off")
+        return {"ok": True}
+
+    async def use_engine(self, engine: str) -> dict:
+        if engine not in ENGINE_NAMES:
+            return {"ok": False, "error": f"Unknown engine: {engine}"}
+        if engine == "soloist" and not _soloist_ready():
+            return {"ok": False, "error": "Set up Soloist first"}
+        await self.stop_engine()
+        self._settings["engine"] = engine
+        _save_settings(self._settings)
+        return await self.start_engine()
+
     async def get_status(self) -> dict:
-        running = self._process is not None and self._process.poll() is None
-        is_playing = self._poll_play_state == "playing"
-        position_ms = self._last_event.get("position_ms", 0) if self._last_event else 0
-        duration_ms = self._last_event.get("duration_ms", 0) if self._last_event else 0
         return {
-            "running": running,
-            "binary_found": os.path.isfile(LIBRESPOT_BIN),
+            "engine": self._engine_status(),
             "settings": {k: v for k, v in self._settings.items()
-                         if k in ("device_name", "bitrate", "spotify_client_id")},
-            "last_event": self._last_event,
-            "track_meta": self._track_meta,
+                         if k in ("device_name", "bitrate")},
+            "track": self._track_meta,
             "volume": self._poll_volume,
-            "active_device": self._active_device,
-            "is_playing": is_playing,
-            "position_ms": position_ms,
-            "duration_ms": duration_ms,
+            "is_playing": self._poll_play_state == "playing",
+            "position_ms": self._position_ms(),
         }
 
     async def get_settings(self) -> dict:
@@ -414,39 +567,52 @@ class Plugin:
         params = {"device_id": device_id} if device_id else None
         try:
             await _exec(_spotify_api_request, endpoint, token, method, params)
+            await self._poll_after_command()
             return {"ok": True}
         except urllib.error.HTTPError as e:
             if e.code == 404 and action == "play":
-                return await self._auto_transfer_and_play(token, device_id)
+                return await self._transfer_and_play(token, device_id)
             if e.code == 404:
-                return {"ok": False, "error": "No active device — connect via Spotify app first"}
+                return {"ok": False, "error": "Nothing is playing"}
             return {"ok": False, "error": _parse_spotify_error(e)}
         except Exception as e:
             decky.logger.error("control_playback(%s) failed: %s", action, e)
             return {"ok": False, "error": str(e)}
 
-    async def _auto_transfer_and_play(self, token: str, device_id: str = "") -> dict:
-        if not device_id:
-            try:
-                data = await _exec(_spotify_api_request, "me/player/devices", token)
-                devices = data.get("devices", []) if data else []
-                if devices:
-                    device_id = devices[0]["id"]
-                    decky.logger.info("No device_id provided, picked %s (%s)", devices[0].get("name"), device_id)
-            except Exception as e:
-                decky.logger.error("Failed to fetch devices for auto-transfer: %s", e)
-        if not device_id:
-            return {"ok": False, "error": "No active device — connect via Spotify app first"}
+    async def _transfer_and_play(self, token: str, device_id: str) -> dict:
         try:
-            decky.logger.info("Auto-transferring playback to %s", device_id)
+            device_id = device_id or await self._find_device(token)
+            if not device_id:
+                return self._no_device_error()
+            decky.logger.info("No active device, playing on %s", device_id)
             await _exec(
                 _spotify_api_request, "me/player", token, "PUT", None,
                 {"device_ids": [device_id], "play": True},
             )
+            await self._poll_after_command()
             return {"ok": True}
         except Exception as e:
-            decky.logger.error("Auto-transfer failed: %s", e)
-            return {"ok": False, "error": "No active device — connect via Spotify app first"}
+            decky.logger.error("Starting playback on a new device failed: %s", e)
+            return self._no_device_error()
+
+    async def _find_device(self, token: str) -> str | None:
+        """Pick where to play while nothing is active: here if possible, else on any other device."""
+        for attempt in range(6):
+            devices = (await _exec(_spotify_api_request, "me/player/devices", token))["devices"]
+            here = next((device for device in devices if device["name"] == self._device_name()), None)
+            if here:
+                return here["id"]
+            # After a restart Spotify only lists Soloist once it has been activated
+            if attempt == 0 and (self._engine != "soloist" or await _soloist_ctl("activate") != 0):
+                break
+            await asyncio.sleep(0.5)
+        return devices[0]["id"] if devices else None
+
+    def _no_device_error(self) -> dict:
+        return {"ok": False, "error": (
+            "No device to play on. Open Spotify on your phone, tap the devices button "
+            f"and choose {self._device_name()}."
+        )}
 
     async def set_volume(self, volume_percent: int) -> dict:
         token = await self._ensure_token()
@@ -459,10 +625,11 @@ class Plugin:
                 _spotify_api_request, "me/player/volume", token, "PUT",
                 {"volume_percent": volume_percent},
             )
+            await self._update_volume(volume_percent)
             return {"ok": True}
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                return {"ok": False, "error": "No active device found"}
+                return {"ok": False, "error": "Nothing is playing"}
             return {"ok": False, "error": _parse_spotify_error(e)}
         except Exception as e:
             decky.logger.error("set_volume(%d) failed: %s", volume_percent, e)
@@ -476,22 +643,20 @@ class Plugin:
             return {"ok": False, "error": "Not authenticated"}
         try:
             data = await _exec(_spotify_api_request, "me/playlists", token, "GET", {"limit": 50, "offset": offset})
-            items = data.get("items", []) if data else []
             playlists = []
-            for p in items:
+            for p in data["items"]:
                 images = p.get("images") or []
                 playlists.append({
                     "id": p["id"],
                     "name": p.get("name", ""),
                     "image_url": _image_url(images),
                     "track_count": (p.get("items") or p.get("tracks") or {}).get("total", 0),
-                    "owner_id": p.get("owner", {}).get("id", ""),
+                    "uri": p.get("uri", ""),
                 })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "playlists": playlists, "total": total, "offset": offset}
+            return {"ok": True, "items": playlists, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
             decky.logger.error("get_playlists failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def get_playlist_tracks(self, playlist_id: str, offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -503,28 +668,14 @@ class Plugin:
                 f"playlists/{playlist_id}/items", token, "GET",
                 {"limit": 50, "offset": offset},
             )
-            items = data.get("items", []) if data else []
-            tracks = []
-            for item in items:
-                t = item.get("item") or item.get("track")
-                if t is None:
-                    continue
-                artists = ", ".join(a["name"] for a in t.get("artists", []))
-                images = t.get("album", {}).get("images") or []
-                tracks.append({
-                    "id": t.get("id"),
-                    "name": t.get("name", ""),
-                    "artist": artists,
-                    "album": t.get("album", {}).get("name", ""),
-                    "uri": t.get("uri", ""),
-                    "duration_ms": t.get("duration_ms", 0),
-                    "image_url": _image_url(images),
-                })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "tracks": tracks, "total": total, "offset": offset}
+            entries = [item.get("item") or item.get("track") for item in data["items"]]
+            tracks = [_track_item(t, f"spotify:playlist:{playlist_id}") for t in entries if t]
+            return {"ok": True, "items": tracks, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code in (403, 404):
+                return {"ok": False, "error": "Spotify does not share the songs of this playlist. You can still play it."}
             decky.logger.error("get_playlist_tracks failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def get_liked_tracks(self, offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -535,28 +686,14 @@ class Plugin:
                 _spotify_api_request, "me/tracks", token, "GET",
                 {"limit": 50, "offset": offset},
             )
-            items = data.get("items", []) if data else []
-            tracks = []
-            for item in items:
-                t = item.get("track")
-                if t is None:
-                    continue
-                artists = ", ".join(a["name"] for a in t.get("artists", []))
-                images = t.get("album", {}).get("images") or []
-                tracks.append({
-                    "id": t.get("id"),
-                    "name": t.get("name", ""),
-                    "artist": artists,
-                    "album": t.get("album", {}).get("name", ""),
-                    "uri": t.get("uri", ""),
-                    "duration_ms": t.get("duration_ms", 0),
-                    "image_url": _image_url(images),
-                })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "tracks": tracks, "total": total, "offset": offset}
+            if self._user_id is None:
+                self._user_id = (await _exec(_spotify_api_request, "me", token))["id"]
+            collection = f"spotify:user:{urllib.parse.quote(self._user_id, safe='')}:collection"
+            tracks = [_track_item(item["track"], collection) for item in data["items"] if item.get("track")]
+            return {"ok": True, "items": tracks, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
             decky.logger.error("get_liked_tracks failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def get_saved_episodes(self, offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -567,9 +704,8 @@ class Plugin:
                 _spotify_api_request, "me/episodes", token, "GET",
                 {"limit": 50, "offset": offset},
             )
-            items = data.get("items", []) if data else []
             episodes = []
-            for item in items:
+            for item in data["items"]:
                 ep = item.get("episode")
                 if ep is None:
                     continue
@@ -577,16 +713,16 @@ class Plugin:
                 episodes.append({
                     "id": ep.get("id"),
                     "name": ep.get("name", ""),
-                    "show_name": ep.get("show", {}).get("name", ""),
+                    "artist": ep.get("show", {}).get("name", ""),
                     "uri": ep.get("uri", ""),
+                    "context_uri": ep.get("show", {}).get("uri", ""),
                     "duration_ms": ep.get("duration_ms", 0),
                     "image_url": _image_url(images),
                 })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "episodes": episodes, "total": total, "offset": offset}
+            return {"ok": True, "items": episodes, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
             decky.logger.error("get_saved_episodes failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def get_saved_albums(self, offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -597,9 +733,8 @@ class Plugin:
                 _spotify_api_request, "me/albums", token, "GET",
                 {"limit": 50, "offset": offset},
             )
-            items = data.get("items", []) if data else []
             albums = []
-            for item in items:
+            for item in data["items"]:
                 a = item.get("album")
                 if a is None:
                     continue
@@ -613,11 +748,10 @@ class Plugin:
                     "track_count": a.get("total_tracks", 0),
                     "uri": a.get("uri", ""),
                 })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "albums": albums, "total": total, "offset": offset}
+            return {"ok": True, "items": albums, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
             decky.logger.error("get_saved_albums failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def get_album_tracks(self, album_id: str, offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -629,48 +763,35 @@ class Plugin:
                 f"albums/{album_id}/tracks", token, "GET",
                 {"limit": 50, "offset": offset},
             )
-            items = data.get("items", []) if data else []
-            tracks = []
-            for t in items:
-                artists = ", ".join(a["name"] for a in t.get("artists", []))
-                tracks.append({
-                    "id": t.get("id"),
-                    "name": t.get("name", ""),
-                    "artist": artists,
-                    "album": "",
-                    "uri": t.get("uri", ""),
-                    "duration_ms": t.get("duration_ms", 0),
-                    "image_url": None,
-                })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "tracks": tracks, "total": total, "offset": offset}
+            tracks = [_track_item(t, f"spotify:album:{album_id}") for t in data["items"]]
+            return {"ok": True, "items": tracks, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
             decky.logger.error("get_album_tracks failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
-    async def get_followed_artists(self) -> dict:
+    async def get_followed_artists(self, after: str | None = None) -> dict:
         token = await self._ensure_token()
         if not token:
             return {"ok": False, "error": "Not authenticated"}
         try:
+            cursor = {"after": after} if after else {}
             data = await _exec(
                 _spotify_api_request, "me/following", token, "GET",
-                {"type": "artist", "limit": 50},
+                {"type": "artist", "limit": 50, **cursor},
             )
-            artists_data = data.get("artists", {}) if data else {}
-            items = artists_data.get("items", [])
+            page = data["artists"]
             artists = []
-            for a in items:
+            for a in page["items"]:
                 images = a.get("images") or []
                 artists.append({
                     "id": a["id"],
                     "name": a.get("name", ""),
                     "image_url": _image_url(images),
                 })
-            return {"ok": True, "artists": artists}
+            return {"ok": True, "items": artists, "total": page["total"], "next": page["cursors"]["after"]}
         except Exception as e:
             decky.logger.error("get_followed_artists failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def get_artist_albums(self, artist_id: str, offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -682,9 +803,8 @@ class Plugin:
                 f"artists/{artist_id}/albums", token, "GET",
                 {"limit": 10, "offset": offset, "include_groups": "album,single"},
             )
-            items = data.get("items", []) if data else []
             albums = []
-            for a in items:
+            for a in data["items"]:
                 images = a.get("images") or []
                 ar = ", ".join(x["name"] for x in a.get("artists", []))
                 albums.append({
@@ -695,11 +815,10 @@ class Plugin:
                     "track_count": a.get("total_tracks", 0),
                     "uri": a.get("uri", ""),
                 })
-            total = data.get("total", 0) if data else 0
-            return {"ok": True, "albums": albums, "total": total, "offset": offset}
+            return {"ok": True, "items": albums, "total": data["total"], "next": _next_offset(data)}
         except Exception as e:
             decky.logger.error("get_artist_albums failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def search_spotify(self, query: str, types: str = "track,artist,album,playlist", offset: int = 0) -> dict:
         token = await self._ensure_token()
@@ -712,16 +831,7 @@ class Plugin:
             )
             if not data:
                 return {"ok": True, "tracks": [], "artists": [], "albums": [], "playlists": []}
-            tracks = []
-            for t in data.get("tracks", {}).get("items", []):
-                artists = ", ".join(a["name"] for a in t.get("artists", []))
-                images = t.get("album", {}).get("images") or []
-                tracks.append({
-                    "id": t.get("id"), "name": t.get("name", ""), "artist": artists,
-                    "album": t.get("album", {}).get("name", ""), "uri": t.get("uri", ""),
-                    "duration_ms": t.get("duration_ms", 0),
-                    "image_url": _image_url(images),
-                })
+            tracks = [_track_item(t, t["album"]["uri"]) for t in data.get("tracks", {}).get("items", [])]
             artists_out = []
             for a in data.get("artists", {}).get("items", []):
                 images = a.get("images") or []
@@ -747,37 +857,41 @@ class Plugin:
                     "id": p["id"], "name": p.get("name", ""),
                     "image_url": _image_url(images),
                     "track_count": (p.get("items") or p.get("tracks") or {}).get("total", 0),
-                    "owner_id": p.get("owner", {}).get("id", ""),
+                    "uri": p.get("uri", ""),
                 })
             return {"ok": True, "tracks": tracks, "artists": artists_out, "albums": albums_out, "playlists": playlists_out}
         except Exception as e:
             decky.logger.error("search_spotify failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
-    async def play_tracks(self, context_uri: str | None = None, offset_uri: str | None = None, uris: list | None = None, position: int = 0) -> dict:
+    async def play_context(self, context_uri: str, offset_uri: str | None = None) -> dict:
+        """Play an album, playlist, show or collection, optionally starting at one of its items."""
         token = await self._ensure_token()
         if not token:
             return {"ok": False, "error": "Not authenticated"}
+        body = {"context_uri": context_uri}
+        if offset_uri:
+            body["offset"] = {"uri": offset_uri}
+
+        def start(params=None):
+            return _exec(_spotify_api_request, "me/player/play", token, "PUT", params, body)
+
         try:
-            body = {}
-            if context_uri:
-                body["context_uri"] = context_uri
-                if offset_uri:
-                    body["offset"] = {"uri": offset_uri}
-            elif uris:
-                body["uris"] = uris
-                if position > 0:
-                    body["offset"] = {"position": position}
-            await _exec(
-                _spotify_api_request, "me/player/play", token, "PUT", None, body,
-            )
+            try:
+                await start()
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                device_id = await self._find_device(token)
+                if not device_id:
+                    return self._no_device_error()
+                await start({"device_id": device_id})
+            await self._poll_after_command()
             return {"ok": True}
         except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return {"ok": False, "error": "No active device"}
             return {"ok": False, "error": _parse_spotify_error(e)}
         except Exception as e:
-            decky.logger.error("play_tracks failed: %s", e)
+            decky.logger.error("play_context failed: %s", e)
             return {"ok": False, "error": str(e)}
 
     # ── Device callable methods ─────────────────────────────────
@@ -792,7 +906,7 @@ class Plugin:
             return {"ok": True, "devices": devices}
         except Exception as e:
             decky.logger.error("get_devices failed: %s", e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": _parse_spotify_error(e)}
 
     async def transfer_playback(self, device_id: str) -> dict:
         token = await self._ensure_token()
@@ -813,26 +927,50 @@ class Plugin:
     # ── OAuth callable methods ─────────────────────────────────
 
     async def start_oauth(self) -> dict:
-        await self._stop_oauth_server()
+        return await self._start_setup_server("")
+
+    async def start_soloist_setup(self) -> dict:
+        return await self._start_setup_server("/soloist")
+
+    async def cancel_setup(self) -> dict:
+        await self._stop_setup_server()
+        return {"ok": True}
+
+    async def _start_setup_server(self, path: str) -> dict:
+        """Serve the phone pages on the local network and return the address to scan."""
+        await self._stop_setup_server()
 
         ssl_ctx, ssl_err = _ensure_ssl_cert()
         if not ssl_ctx:
             return {"ok": False, "error": f"Failed to create SSL certificate: {ssl_err}"}
 
-        mdns_host = _get_mdns_host()
-        base_url = f"https://{mdns_host}:{OAUTH_SERVER_PORT}"
+        base_url = f"https://{_get_mdns_host()}:{OAUTH_SERVER_PORT}"
         self._oauth_redirect_uri = f"{base_url}/callback"
 
         try:
-            self._oauth_server = await asyncio.start_server(
-                self._handle_oauth_connection, "0.0.0.0", OAUTH_SERVER_PORT,
+            self._setup_server = await asyncio.start_server(
+                self._handle_setup_request, "0.0.0.0", OAUTH_SERVER_PORT,
                 ssl=ssl_ctx,
             )
         except OSError as e:
-            return {"ok": False, "error": f"Cannot start OAuth server: {e}"}
+            return {"ok": False, "error": f"Cannot start setup server: {e}"}
 
-        decky.logger.info("OAuth started, landing URL: %s", base_url)
-        return {"ok": True, "landing_url": base_url}
+        decky.logger.info("Setup server started, landing URL: %s%s", base_url, path)
+        return {"ok": True, "landing_url": f"{base_url}{path}"}
+
+    async def _setup_soloist(self, api_key: str):
+        """Install Soloist, store the key and switch over. Runs after the phone page is answered."""
+        await self.stop_engine()
+        await self._set_engine_state("installing")
+        try:
+            await _exec(_install_soloist, timeout=300)
+            await _exec(_save_soloist_key, api_key, timeout=20)
+        except Exception as e:
+            await self._set_engine_state("failed", f"Could not set up Soloist: {e}")
+            return
+        self._settings["engine"] = "soloist"
+        _save_settings(self._settings)
+        await self.start_engine()
 
     async def get_auth_status(self) -> dict:
         if self._access_token and self._refresh_token:
@@ -846,9 +984,12 @@ class Plugin:
         self._access_token = None
         self._refresh_token = None
         self._token_expires_at = 0
+        self._user_id = None
         self._poll_play_state = None
         self._poll_track_id = None
         self._poll_volume = None
+        self._track_meta = None
+        self._last_event = None
         self._active_device = None
         self._settings["spotify_client_id"] = ""
         for key in ("access_token", "refresh_token", "token_expires_at"):
@@ -884,32 +1025,9 @@ class Plugin:
 
     async def _handle_dashboard_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            data = await asyncio.wait_for(reader.read(65536), timeout=10)
-            if not data:
-                writer.close()
-                return
-
-            request_line = data.decode("utf-8", errors="replace").split("\r\n")[0]
-            parts = request_line.split(" ")
-            if len(parts) < 2:
-                await self._send_json(writer, 400, {"error": "Bad request"})
-                return
-
-            method, raw_path = parts[0], parts[1]
-            parsed = urllib.parse.urlparse(raw_path)
-            path = parsed.path
-            qs = urllib.parse.parse_qs(parsed.query)
-
-            # Parse JSON body for POST requests
-            body_json = None
-            if method == "POST":
-                raw_str = data.decode("utf-8", errors="replace")
-                header_body = raw_str.split("\r\n\r\n", 1)
-                if len(header_body) > 1 and header_body[1].strip():
-                    try:
-                        body_json = json.loads(header_body[1])
-                    except (json.JSONDecodeError, ValueError) as e:
-                        decky.logger.warning("Dashboard POST body JSON parse failed: %s", e)
+            method, target, body = await _read_request(reader)
+            path = target.path
+            qs = urllib.parse.parse_qs(target.query)
 
             # CORS preflight
             if method == "OPTIONS":
@@ -965,7 +1083,7 @@ class Plugin:
                 result = await self.get_album_tracks(album_id, offset)
                 await self._send_json(writer, 200, result)
             elif path == "/api/artists" and method == "GET":
-                result = await self.get_followed_artists()
+                result = await self.get_followed_artists(qs.get("offset", [None])[0])
                 await self._send_json(writer, 200, result)
             elif path.startswith("/api/artists/") and path.endswith("/albums") and method == "GET":
                 artist_id = path.split("/")[3]
@@ -981,12 +1099,8 @@ class Plugin:
                     result = await self.search_spotify(q, offset=offset)
                     await self._send_json(writer, 200, result)
             elif path == "/api/play" and method == "POST":
-                b = body_json or {}
-                context_uri = b.get("context_uri") or qs.get("context_uri", [None])[0]
-                offset_uri = b.get("offset_uri") or qs.get("offset_uri", [None])[0]
-                uris = b.get("uris")
-                position = b.get("position", 0)
-                result = await self.play_tracks(context_uri, offset_uri, uris, position)
+                request = json.loads(body)
+                result = await self.play_context(request["context_uri"], request.get("offset_uri"))
                 await self._send_json(writer, 200, result)
             # Static files
             elif path == "/" or path == "/index.html":
@@ -996,11 +1110,8 @@ class Plugin:
             else:
                 # SPA fallback: serve index.html for non-API, non-asset paths
                 await self._serve_static(writer, "index.html")
-        except asyncio.TimeoutError:
-            try:
-                writer.close()
-            except Exception:
-                pass
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+            writer.close()
         except Exception as e:
             decky.logger.error("Dashboard request error: %s", e)
             try:
@@ -1029,26 +1140,14 @@ class Plugin:
         writer.close()
 
     async def _api_status(self, writer: asyncio.StreamWriter):
-        running = self._process is not None and self._process.poll() is None
-        is_playing = self._poll_play_state == "playing"
-
-        # Estimate position from last event
-        position_ms = 0
-        duration_ms = 0
-        if self._last_event:
-            position_ms = self._last_event.get("position_ms", 0)
-            duration_ms = self._last_event.get("duration_ms", 0)
-
-        data = {
+        await self._send_json(writer, 200, {
             "authenticated": self._access_token is not None,
-            "librespot_running": running,
-            "play_state": self._poll_play_state,
+            "engine": self._engine_status(),
             "track": self._track_meta,
-            "position_ms": position_ms,
-            "is_playing": is_playing,
+            "position_ms": self._position_ms(),
+            "is_playing": self._poll_play_state == "playing",
             "volume": self._poll_volume,
-        }
-        await self._send_json(writer, 200, data)
+        })
 
     async def _send_json(self, writer: asyncio.StreamWriter, status: int, data: dict):
         reason = {200: "OK", 204: "No Content", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error", 502: "Bad Gateway"}.get(status, "OK")
@@ -1076,6 +1175,7 @@ class Plugin:
             ".png": "image/png",
             ".ico": "image/x-icon",
             ".json": "application/json",
+            ".woff2": "font/woff2",
         }
         ext = os.path.splitext(file_path)[1]
         content_type = mime_map.get(ext, "application/octet-stream")
@@ -1095,72 +1195,141 @@ class Plugin:
 
     # ── Internal helpers ───────────────────────────────────────
 
-    async def _kill_librespot(self):
-        proc = self._process
+    @property
+    def _engine(self) -> str:
+        return self._settings.get("engine", "librespot")
+
+    def _device_name(self) -> str:
+        return self._settings.get("device_name") or socket.gethostname()
+
+    def _engine_status(self) -> dict:
+        return {
+            "engine": self._engine,
+            "state": self._engine_state,
+            "error": self._engine_error,
+            "device_name": self._device_name(),
+            "soloist_ready": _soloist_ready(),
+        }
+
+    async def _set_engine_state(self, state: str, error: str | None = None):
+        if (state, error) == (self._engine_state, self._engine_error):
+            return
+        self._engine_state, self._engine_error = state, error
+        decky.logger.info("Engine %s: %s%s", self._engine, state, f" ({error})" if error else "")
+        await decky.emit("engine_status", self._engine_status())
+
+    async def _run_engine(self):
+        """Keep the selected engine running until it is stopped, refused or keeps failing."""
+        failures = 0
+        try:
+            while True:
+                await self._wait_for_network()
+                started = time.monotonic()
+                self._spawn_engine()
+                exit_code = await self._watch_engine()
+                if exit_code is None:
+                    decky.logger.info("System woke up, restarting %s", self._engine)
+                    await self._kill_engine()
+                    await self._set_engine_state("starting")
+                    continue
+                self._clear_pid()
+                decky.logger.error("%s exited with code %s", self._engine, exit_code)
+                failures = failures + 1 if time.monotonic() - started < ENGINE_STABLE_SECONDS else 1
+                if failures > ENGINE_MAX_RESTARTS:
+                    raise RuntimeError(f"{ENGINE_NAMES[self._engine]} keeps stopping (code {exit_code})")
+                if exit_code == SOLOIST_EXPIRED and self._engine == "soloist":
+                    await self._set_engine_state("installing")
+                    await _exec(_install_soloist, timeout=300)
+                await self._set_engine_state("starting")
+                await asyncio.sleep(min(2 ** failures, 30))
+        except AudioRefused:
+            await self._kill_engine()
+            await self._set_engine_state("refused")
+        except Exception as e:
+            await self._kill_engine()
+            await self._set_engine_state("failed", str(e))
+
+    async def _wait_for_network(self):
+        """Both engines give up when started offline, so hold them back until Spotify answers."""
+        while not await _spotify_reachable():
+            await self._set_engine_state("offline")
+            await asyncio.sleep(5)
+
+    def _spawn_engine(self):
+        self._kill_stale_engine()
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        cmd = _engine_command(self._engine, self._device_name(), self._settings.get("bitrate", 320))
+        decky.logger.info("Starting %s", " ".join(cmd))
+        env = {**os.environ, "PULSE_SERVER": PULSE_SERVER, "XDG_RUNTIME_DIR": USER_RUNTIME_DIR}
+        with open(ENGINE_LOG_FILE, "wb") as log:
+            self._process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        self._pa_volume_boosted = False
+        self._write_pid(self._process.pid)
+
+    async def _watch_engine(self) -> int | None:
+        """Return the engine's exit code, or None once the system slept and woke up."""
+        while self._process.poll() is None:
+            await self._check_engine()
+            before = time.time()
+            await asyncio.sleep(ENGINE_TICK_SECONDS)
+            if time.time() - before > SUSPEND_GAP_SECONDS:
+                return None
+        return self._process.returncode
+
+    async def _check_engine(self):
+        if self._engine == "soloist":
+            code = 0 if self._engine_state == "ready" else await _soloist_ctl("now")
+            if code == SOLOIST_CTL_UNREACHABLE:
+                return
+            paired = code == 0
+        else:
+            if _audio_refused():
+                raise AudioRefused
+            paired = os.path.isfile(LIBRESPOT_CREDENTIALS)
+            if not self._pa_volume_boosted:
+                await self._boost_pa_volume()
+        await self._set_engine_state("ready" if paired else "pairing")
+
+    async def _kill_engine(self):
+        proc, self._process = self._process, None
         if proc is None:
             return
-        self._process = None
-
-        if proc.poll() is not None:
-            self._clear_pid()
-            return
-
-        decky.logger.info("Stopping librespot pid=%d", proc.pid)
-        try:
+        if proc.poll() is None:
+            decky.logger.info("Stopping %s pid=%d", self._engine, proc.pid)
             proc.terminate()
-        except ProcessLookupError:
-            self._clear_pid()
-            return
-
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            decky.logger.warning("librespot did not exit, sending SIGKILL")
             try:
+                await _exec(lambda: proc.wait(timeout=5))
+            except subprocess.TimeoutExpired:
+                decky.logger.warning("%s did not exit, killing it", self._engine)
                 proc.kill()
-            except ProcessLookupError:
-                pass
-            proc.wait(timeout=3)
+                await _exec(proc.wait)
         self._clear_pid()
 
-    def _kill_stale_librespot(self):
-        """Kill orphan librespot left by a previous plugin instance via PID file."""
+    def _kill_stale_engine(self):
+        """Stop an engine orphaned by a previous plugin instance."""
         try:
-            with open(LIBRESPOT_PID_FILE, "r") as f:
-                old_pid = int(f.read().strip())
-        except (FileNotFoundError, ValueError):
-            return
-        try:
-            os.kill(old_pid, 0)  # check alive
-        except ProcessLookupError:
-            self._clear_pid()
-            return
-        decky.logger.info("Killing stale librespot pid=%d", old_pid)
-        try:
-            os.kill(old_pid, 15)  # SIGTERM
-        except ProcessLookupError:
+            with open(ENGINE_PID_FILE) as f:
+                pid = int(f.read())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                binary = os.fsdecode(f.read().split(b"\0")[0])
+            if binary in (LIBRESPOT_BIN, SOLOIST_BIN):
+                decky.logger.info("Stopping stale engine pid=%d", pid)
+                os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
             pass
         self._clear_pid()
 
     @staticmethod
     def _write_pid(pid: int):
-        os.makedirs(os.path.dirname(LIBRESPOT_PID_FILE), exist_ok=True)
-        with open(LIBRESPOT_PID_FILE, "w") as f:
+        with open(ENGINE_PID_FILE, "w") as f:
             f.write(str(pid))
 
     @staticmethod
     def _clear_pid():
         try:
-            os.remove(LIBRESPOT_PID_FILE)
+            os.remove(ENGINE_PID_FILE)
         except FileNotFoundError:
             pass
-
-    def _start_monitor(self):
-        if self._monitor_task and not self._monitor_task.done():
-            return
-        self._monitor_task = asyncio.get_event_loop().create_task(
-            self._monitor_process()
-        )
 
     def _start_api_poll(self):
         if self._api_poll_task and not self._api_poll_task.done():
@@ -1179,139 +1348,109 @@ class Plugin:
                 pass
         self._api_poll_task = None
 
-    async def _stop_monitor(self):
-        task = self._monitor_task
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        self._monitor_task = None
-
     # ── OAuth / Spotify API helpers ──────────────────────────
 
-    async def _handle_oauth_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    async def _handle_setup_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            data = await asyncio.wait_for(reader.read(4096), timeout=10)
-            if not data:
-                writer.close()
-                return
-
-            request_line = data.decode("utf-8", errors="replace").split("\r\n")[0]
-            parts = request_line.split(" ")
-            if len(parts) < 2:
-                await self._send_http_response(writer, 400, "Bad request")
-                return
-
-            path = parts[1]
-            parsed = urllib.parse.urlparse(path)
-
-            # Ignore favicon and other irrelevant requests
-            if parsed.path == "/favicon.ico":
-                await self._send_http_response(writer, 404, "Not found")
-                return
-
-            if parsed.path == "/callback":
-                await self._handle_oauth_callback(parsed.query, writer)
-            elif parsed.path == "/auth":
-                await self._handle_auth_redirect(parsed.query, writer)
+            method, target, body = await _read_request(reader)
+            if target.path == "/callback":
+                await self._handle_oauth_callback(target.query, writer)
+            elif target.path == "/auth":
+                await self._handle_auth_redirect(target.query, writer)
+            elif target.path == "/soloist" and method == "POST":
+                await self._handle_soloist_key(body.decode(), writer)
+            elif target.path == "/soloist":
+                await self._send_page(writer, 200, "Set up Soloist", SOLOIST_FORM)
+            elif target.path == "/":
+                await self._send_login_page(writer)
             else:
-                await self._send_landing_page(writer)
-        except asyncio.TimeoutError:
-            decky.logger.debug("OAuth connection timed out (no data received)")
-            try:
-                writer.close()
-            except Exception:
-                pass
+                await self._send_page(writer, 404, "Page not found", "<p>Scan the QR code on your Deck again.</p>")
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+            writer.close()  # browsers open spare connections without using them
         except Exception as e:
-            decky.logger.error("OAuth connection error [%s]: %s", type(e).__name__, e)
+            decky.logger.error("Setup request error [%s]: %s", type(e).__name__, e)
             try:
-                await self._send_http_response(writer, 500, f"Error: {e}")
+                await self._send_page(writer, 500, "Something went wrong", f"<p>{escape(str(e))}</p>")
             except Exception:
                 pass
+
+    async def _send_login_page(self, writer: asyncio.StreamWriter):
+        client_id = escape(self._settings.get("spotify_client_id", ""), quote=True)
+        await self._send_page(writer, 200, "Connect Spotify", f"""
+<form action="/auth">
+<ol>
+<li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank">Spotify developer dashboard</a> and create an app. Check <strong>Web API</strong>.</li>
+<li>Give the app this redirect URI: <code>{escape(self._oauth_redirect_uri)}</code></li>
+<li><label for="client_id">Paste the app's Client ID here:</label>
+<input id="client_id" name="client_id" value="{client_id}" required autocapitalize="off" autocomplete="off" spellcheck="false"></li>
+</ol>
+<button>Continue to Spotify</button>
+</form>""")
 
     async def _handle_oauth_callback(self, query: str, writer: asyncio.StreamWriter):
+        fields = urllib.parse.parse_qs(query)
         try:
-            qs = urllib.parse.parse_qs(query)
-            code = qs.get("code", [None])[0]
-            if not code:
-                await self._send_http_response(writer, 400, "Missing code parameter.")
-                return
-
+            if "code" not in fields:
+                raise RuntimeError(f"Spotify answered: {fields.get('error', ['no login code'])[0]}")
             client_id = self._settings.get("spotify_client_id", "").strip()
             token_data = await _exec(_spotify_token_request, {
                 "grant_type": "authorization_code",
-                "code": code,
+                "code": fields["code"][0],
                 "redirect_uri": self._oauth_redirect_uri,
                 "client_id": client_id,
                 "code_verifier": self._pkce_verifier,
             })
-
-            self._access_token = token_data["access_token"]
-            self._refresh_token = token_data.get("refresh_token")
-            self._token_expires_at = time.time() + token_data.get("expires_in", 3600) - 60
-            self._token_retry_at = 0
-            self._settings["access_token"] = self._access_token
-            self._settings["refresh_token"] = self._refresh_token
-            self._settings["token_expires_at"] = self._token_expires_at
-            self._settings["scopes_version"] = CURRENT_SCOPES_VERSION
-            _save_settings(self._settings)
-
-            html = (
-                '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">'
-                '<title>Deckify</title></head>'
-                '<body style="background:#121212;color:#fff;display:flex;justify-content:center;'
-                'align-items:center;min-height:100vh;margin:0;font-family:-apple-system,sans-serif">'
-                '<div style="text-align:center">'
-                '<h2 style="color:#1DB954">Authorization Successful</h2>'
-                '<p style="color:#b3b3b3">You can close this page and return to your Steam Deck.</p>'
-                '</div></body></html>'
-            )
-            await self._send_html(writer, 200, html)
-            self._start_api_poll()
-            await decky.emit("oauth_complete", {"authenticated": True})
-            decky.logger.info("OAuth complete, tokens saved")
         except Exception as e:
             decky.logger.error("OAuth callback error: %s", e)
-            await self._send_http_response(writer, 500, f"Error: {e}")
-        finally:
-            await self._stop_oauth_server()
+            await self._send_page(
+                writer, 400, "Spotify did not connect",
+                f'<p class="error">{escape(str(e))}</p><p><a href="/">Try again</a></p>',
+            )
+            return
 
-    async def _send_landing_page(self, writer: asyncio.StreamWriter):
-        client_id = self._settings.get("spotify_client_id", "").strip()
-        redirect_uri = self._oauth_redirect_uri or ""
-        html = (
-            '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Deckify - Spotify Login</title></head>'
-            '<body style="background:#121212;color:#fff;display:flex;justify-content:center;'
-            'align-items:center;min-height:100vh;margin:0;font-family:-apple-system,sans-serif">'
-            '<div style="text-align:center;padding:24px;max-width:400px">'
-            '<h1 style="font-size:28px;margin-bottom:8px">Deckify</h1>'
-            '<p style="color:#b3b3b3;margin-bottom:24px">Connect your Spotify account to your Steam Deck</p>'
-            '<form action="/auth" method="get" style="text-align:left">'
-            '<label style="display:block;color:#b3b3b3;font-size:14px;margin-bottom:6px">Spotify Client ID</label>'
-            f'<input name="client_id" type="text" required value="{escape(client_id, quote=True)}"'
-            ' placeholder="e.g. a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"'
-            ' style="width:100%;padding:12px;border:1px solid #333;border-radius:8px;'
-            'background:#1a1a1a;color:#fff;font-size:14px;box-sizing:border-box;margin-bottom:16px">'
-            '<p style="color:#666;font-size:12px;margin:0 0 16px">'
-            'Redirect URI for your Spotify App settings:<br>'
-            f'<code style="color:#999;word-break:break-all">{escape(redirect_uri)}</code></p>'
-            '<button type="submit" style="width:100%;padding:14px;border:none;border-radius:24px;'
-            'background:#1DB954;color:#fff;font-size:16px;font-weight:600;cursor:pointer">Continue</button>'
-            '</form>'
-            '<p style="color:#666;font-size:11px;margin-top:24px">'
-            'Create an app at <span style="color:#999">developer.spotify.com</span></p>'
-            '</div></body></html>'
+        self._access_token = token_data["access_token"]
+        self._refresh_token = token_data.get("refresh_token")
+        self._token_expires_at = time.time() + token_data.get("expires_in", 3600) - 60
+        self._token_retry_at = 0
+        self._settings["access_token"] = self._access_token
+        self._settings["refresh_token"] = self._refresh_token
+        self._settings["token_expires_at"] = self._token_expires_at
+        self._settings["scopes_version"] = CURRENT_SCOPES_VERSION
+        _save_settings(self._settings)
+        self._start_api_poll()
+        await decky.emit("oauth_complete", {"authenticated": True})
+        decky.logger.info("OAuth complete, tokens saved")
+
+        next_step = "You can close this page and go back to your Deck."
+        if self._engine_state == "pairing":
+            next_step = f"One step left. {self._pairing_steps()}"
+        await self._send_page(writer, 200, "Spotify is connected", f"<p>{next_step}</p>")
+        await self._stop_setup_server()
+
+    async def _handle_soloist_key(self, form: str, writer: asyncio.StreamWriter):
+        api_key = urllib.parse.parse_qs(form).get("api_key", [""])[0].strip()
+        if not (0 < len(api_key) <= 4096 and api_key.isascii() and api_key.isprintable() and " " not in api_key):
+            error = '<p class="error">That is not a Soloist API key. Copy it from Spotify again.</p>'
+            await self._send_page(writer, 400, "Set up Soloist", error + SOLOIST_FORM)
+            return
+        self._setup_task = asyncio.create_task(self._setup_soloist(api_key))
+        await self._send_page(writer, 200, "Key saved", f"""
+<ol>
+<li>Your Deck is now downloading Soloist from Spotify. This can take a minute.</li>
+<li>{self._pairing_steps()}</li>
+</ol>""")
+        await self._stop_setup_server()
+
+    def _pairing_steps(self) -> str:
+        return (
+            "Open the Spotify app on the same Wi-Fi as your Deck, play something, tap the devices button "
+            f"and choose <strong>{escape(self._device_name())}</strong>."
         )
-        await self._send_html(writer, 200, html)
 
     async def _handle_auth_redirect(self, query: str, writer: asyncio.StreamWriter):
-        qs = urllib.parse.parse_qs(query)
-        client_id = (qs.get("client_id", [""])[0]).strip()
+        client_id = urllib.parse.parse_qs(query).get("client_id", [""])[0].strip()
         if not client_id:
-            await self._send_http_response(writer, 400, "Missing client_id")
+            await self._send_login_page(writer)
             return
         self._settings["spotify_client_id"] = client_id
         _save_settings(self._settings)
@@ -1336,7 +1475,7 @@ class Plugin:
         writer.close()
 
     async def _send_html(self, writer: asyncio.StreamWriter, status: int, html: str):
-        reason = {200: "OK", 400: "Bad Request", 500: "Internal Server Error"}.get(status, "OK")
+        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error"}.get(status, "OK")
         encoded = html.encode("utf-8")
         header = (
             f"HTTP/1.1 {status} {reason}\r\n"
@@ -1348,16 +1487,15 @@ class Plugin:
         await writer.drain()
         writer.close()
 
-    async def _send_http_response(self, writer: asyncio.StreamWriter, status: int, body: str):
-        html = f"<html><body><h2>{body}</h2></body></html>"
-        await self._send_html(writer, status, html)
+    async def _send_page(self, writer: asyncio.StreamWriter, status: int, title: str, body: str):
+        await self._send_html(writer, status, _page(title, body))
 
-    async def _stop_oauth_server(self):
-        if self._oauth_server:
-            self._oauth_server.close()
-            await self._oauth_server.wait_closed()
-            self._oauth_server = None
-            decky.logger.info("OAuth callback server stopped")
+    async def _stop_setup_server(self):
+        server, self._setup_server = self._setup_server, None
+        if server:
+            server.close()
+            await server.wait_closed()
+            decky.logger.info("Setup server stopped")
 
     async def _ensure_token(self) -> str | None:
         if not self._access_token:
@@ -1437,7 +1575,7 @@ class Plugin:
                 self._poll_track_id = None
                 event = {"event": "stopped"}
                 self._last_event = event
-                await decky.emit("librespot_event", event)
+                await decky.emit("playback_event", event)
             return True
 
         item = data.get("item")
@@ -1445,7 +1583,7 @@ class Plugin:
             return True
 
         is_playing = data.get("is_playing", False)
-        progress_ms = data.get("progress_ms", 0)
+        progress_ms = data.get("progress_ms") or 0
         track_id = item.get("id", "")
         duration_ms = item.get("duration_ms", 0)
 
@@ -1461,7 +1599,7 @@ class Plugin:
                 artist = ", ".join(a["name"] for a in item.get("artists", [])) or "Unknown"
                 album_name = album.get("name", "")
                 images = album.get("images") or []
-            artwork_url = _image_url(images)
+            artwork_url = _image_url(images, width=640)
             meta = {
                 "track_id": track_id,
                 "name": item.get("name", "Unknown"),
@@ -1474,25 +1612,17 @@ class Plugin:
             await decky.emit("track_metadata", meta)
 
         new_state = "playing" if is_playing else "paused"
-        if is_playing:
-            # Always emit playing with latest position so frontend re-anchors
-            event = {
-                "event": "playing",
-                "track_id": track_id,
-                "position_ms": progress_ms,
-                "duration_ms": duration_ms,
-            }
-            self._last_event = event
-            await decky.emit("librespot_event", event)
-        elif new_state != self._poll_play_state:
-            event = {
-                "event": "paused",
-                "track_id": track_id,
-                "position_ms": progress_ms,
-                "duration_ms": duration_ms,
-            }
-            self._last_event = event
-            await decky.emit("librespot_event", event)
+        event = {
+            "event": new_state,
+            "track_id": track_id,
+            "position_ms": progress_ms,
+            "duration_ms": duration_ms,
+        }
+        self._last_event = event
+        self._polled_at = time.monotonic()
+        # Always emit while playing so the frontend re-anchors its position
+        if is_playing or new_state != self._poll_play_state:
+            await decky.emit("playback_event", event)
         self._poll_play_state = new_state
 
         device = data.get("device", {})
@@ -1507,13 +1637,28 @@ class Plugin:
             if device["id"] != prev_id:
                 await decky.emit("device_changed", new_device)
         volume_percent = device.get("volume_percent")
-        if volume_percent is not None and volume_percent != self._poll_volume:
-            self._poll_volume = volume_percent
-            event = {"event": "volume_set", "volume": volume_percent}
-            self._last_event = event
-            await decky.emit("librespot_event", event)
+        if volume_percent is not None:
+            await self._update_volume(volume_percent)
 
         return True
+
+    async def _update_volume(self, volume_percent: int):
+        if volume_percent != self._poll_volume:
+            self._poll_volume = volume_percent
+            await decky.emit("playback_event", {"event": "volume_set", "volume": volume_percent})
+
+    def _position_ms(self) -> int:
+        """Position right now: the last poll is up to three seconds old."""
+        event = self._last_event or {}
+        position = event.get("position_ms", 0)
+        if event.get("event") != "playing":
+            return position
+        return min(position + int((time.monotonic() - self._polled_at) * 1000), event["duration_ms"])
+
+    async def _poll_after_command(self):
+        """Learn what a command did now instead of at the next regular poll."""
+        await asyncio.sleep(0.6)  # Spotify needs a moment to apply it
+        await self._poll_playback()
 
     async def _boost_pa_volume(self):
         """Set librespot's PulseAudio sink-input to 150% for audible volume."""
@@ -1554,85 +1699,8 @@ class Plugin:
         except Exception as e:
             decky.logger.warning("Failed to boost PA volume: %s", e)
 
-    async def _monitor_process(self):
-        """Monitor librespot process health and detect system sleep/wake."""
-        self._stable_start = time.time()
-        last_tick = time.time()
-        MAX_CRASHES = 5
-        CRASH_WINDOW = 600  # 10 minutes
-        STABLE_THRESHOLD = 60  # seconds before resetting crash counter
-        SUSPEND_THRESHOLD = 30  # a 3s tick taking >30s means system was suspended
-
-        try:
-            while True:
-                now = time.time()
-                elapsed = now - last_tick
-                last_tick = now
-
-                if elapsed > SUSPEND_THRESHOLD and self._process and self._process.poll() is None:
-                    decky.logger.info(
-                        "System wake detected (gap=%.0fs), restarting librespot", elapsed,
-                    )
-                    await self._kill_librespot()
-                    await self.start_librespot()
-                    self._crash_timestamps.clear()
-                    self._stable_start = time.time()
-                    last_tick = time.time()
-                    continue
-
-                if self._process and self._process.poll() is not None:
-                    rc = self._process.returncode
-                    self._process = None
-                    msg = f"librespot exited unexpectedly (code {rc})"
-                    decky.logger.error(msg)
-
-                    now = time.time()
-                    if now - self._stable_start >= STABLE_THRESHOLD:
-                        self._crash_timestamps.clear()
-                    self._crash_timestamps = [
-                        t for t in self._crash_timestamps if now - t < CRASH_WINDOW
-                    ]
-                    if len(self._crash_timestamps) < MAX_CRASHES:
-                        self._crash_timestamps.append(now)
-                        attempt = len(self._crash_timestamps)
-                        delay = min(2 ** attempt, 30)
-                        decky.logger.info(
-                            "Auto-restart attempt %d/%d in %ds",
-                            attempt, MAX_CRASHES, delay,
-                        )
-                        await decky.emit("librespot_status", {
-                            "running": False,
-                            "error": f"Crashed (code {rc}), restarting in {delay}s...",
-                            "auto_restarting": True,
-                        })
-                        await asyncio.sleep(delay)
-                        result = await self.start_librespot()
-                        if result.get("ok"):
-                            self._stable_start = time.time()
-                            continue
-                        else:
-                            await decky.emit("librespot_status", {
-                                "running": False,
-                                "error": f"Auto-restart failed: {result.get('error', 'unknown')}",
-                            })
-                            break
-                    else:
-                        decky.logger.error("Max auto-restart attempts reached")
-                        await decky.emit("librespot_status", {
-                            "running": False,
-                            "error": f"Crashed (code {rc}). Auto-restart limit reached — restart manually.",
-                        })
-                        break
-
-                if not self._pa_volume_boosted:
-                    await self._boost_pa_volume()
-
-                await asyncio.sleep(3)
-        except asyncio.CancelledError:
-            pass
-
     async def _poll_api_loop(self):
-        """Poll Spotify Web API for playback state, independent of librespot process."""
+        """Poll Spotify Web API for playback state, independent of the engine."""
         try:
             while True:
                 await self._poll_playback()

@@ -19,6 +19,13 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(parse_qs(local.query), {"url": [source]})
         self.assertIsNone(main._image_url([]))
 
+    def test_smallest_sufficient_image_is_used(self):
+        images = [{"url": f"{IMAGE}-{width}", "width": width} for width in (640, 300, 64)]
+        for width, expected in [(300, 300), (301, 640), (640, 640), (1000, 640), (10, 64)]:
+            with self.subTest(width=width):
+                self.assertTrue(main._image_url(images, width).endswith(f"-{expected}"))
+        self.assertTrue(main._image_url([{"url": IMAGE, "width": None}]).endswith("album-cover"))
+
     def test_non_spotify_urls_are_rejected_before_fetch(self):
         urls = ["http://i.scdn.co/image/a", "https://127.0.0.1/a",
                 "https://i.scdn.co.example.com/a", "file:///etc/passwd",

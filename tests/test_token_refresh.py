@@ -12,6 +12,7 @@ with patch.dict("sys.modules", {"decky": SimpleNamespace(
     DECKY_PLUGIN_SETTINGS_DIR=tempfile.gettempdir(),
     DECKY_PLUGIN_DIR=tempfile.gettempdir(),
     DECKY_PLUGIN_RUNTIME_DIR=tempfile.gettempdir(),
+    DECKY_PLUGIN_LOG_DIR=tempfile.gettempdir(),
     logger=Mock(),
     emit=AsyncMock(),
 )}):

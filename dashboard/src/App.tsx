@@ -1,219 +1,99 @@
-import { useEffect, useState, useRef, useCallback } from "react";
-import { FaPlay, FaPause, FaStepBackward, FaStepForward, FaVolumeUp, FaBars, FaSearch } from "react-icons/fa";
-import { fetchStatus, controlPlayback, setVolume, type StatusResponse } from "./api";
-import Sidebar from "./Sidebar";
-import SearchOverlay from "./SearchOverlay";
-import { formatMs } from "./utils";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { control, fetchStatus, play, positionAt, setVolume, type Status, type Target } from "./api";
+import Library from "./Library";
+import { noticeFor } from "./notice";
+import { PlaybackContext } from "./playback";
+import Player from "./Player";
+
+const UNREACHABLE = "Deckify is not responding. Check in Decky that the plugin is running.";
+
+/** The backend's status, and a way to run a command and show what it did. */
+function useBackend(onError: (message: string) => void) {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [isReachable, setReachable] = useState(true);
+  const running = useRef(0);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await fetchStatus());
+      setReachable(true);
+    } catch {
+      setReachable(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    // A poll during a command would bring back the state from before it
+    const timer = setInterval(() => running.current || refresh(), 3000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  const run = useCallback(
+    async (command: Promise<unknown>) => {
+      running.current++;
+      try {
+        await command;
+      } catch (error) {
+        onError((error as Error).message);
+      } finally {
+        running.current--;
+      }
+      await refresh();
+    },
+    [onError, refresh],
+  );
+
+  return { status, setStatus, isReachable, run };
+}
 
 export default function App() {
-  const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [localVolume, setLocalVolume] = useState<number>(50);
-  const [progress, setProgress] = useState(0);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const anchorRef = useRef<{ positionMs: number; startTime: number; durationMs: number } | null>(null);
-  const volumeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const volumeDragging = useRef(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [pending, setPending] = useState<string>();
+  const { status, setStatus, isReachable, run } = useBackend(setMessage);
 
-  // Poll /api/status
   useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      try {
-        const s = await fetchStatus();
-        if (!active) return;
-        setStatus(s);
+    if (!message) return;
+    const timer = setTimeout(() => setMessage(null), 5000);
+    return () => clearTimeout(timer);
+  }, [message]);
 
-        // Update anchor for progress estimation
-        const dur = s.track?.duration_ms ?? 0;
-        if (s.is_playing && dur > 0) {
-          anchorRef.current = { positionMs: s.position_ms, startTime: Date.now(), durationMs: dur };
-        } else if (!s.is_playing && dur > 0) {
-          anchorRef.current = { positionMs: s.position_ms, startTime: Date.now(), durationMs: dur };
-        } else {
-          anchorRef.current = null;
-          setProgress(0);
-        }
+  const toggle = () => {
+    if (!status) return;
+    const now = Date.now();
+    setStatus({ ...status, is_playing: !status.is_playing, position_ms: positionAt(status, now), received_at: now });
+    run(control(status.is_playing ? "pause" : "play"));
+  };
 
-        // Sync volume from remote (only if not actively dragging)
-        if (s.volume !== null && !volumeDragging.current) {
-          setLocalVolume(s.volume);
-        }
-        setError(null);
-      } catch (e) {
-        console.error("Status poll failed:", e);
-        if (active) setError("Cannot reach backend");
-      }
-    };
-    poll();
-    const id = setInterval(poll, 3000);
-    return () => { active = false; clearInterval(id); };
-  }, []);
+  const start = useCallback(
+    async (target: Target) => {
+      setPending(target.uri ?? target.context_uri);
+      await run(play(target));
+      setPending(undefined);
+    },
+    [run],
+  );
 
-  // Progress tick
-  useEffect(() => {
-    if (!status?.is_playing) return;
-    const id = setInterval(() => {
-      const a = anchorRef.current;
-      if (!a || a.durationMs <= 0) return;
-      const current = a.positionMs + (Date.now() - a.startTime);
-      setProgress(Math.min(current / a.durationMs, 1));
-    }, 250);
-    return () => clearInterval(id);
-  }, [status?.is_playing]);
-
-  // Sync progress when paused
-  useEffect(() => {
-    if (status && !status.is_playing) {
-      const a = anchorRef.current;
-      if (a && a.durationMs > 0) {
-        setProgress(Math.min(a.positionMs / a.durationMs, 1));
-      }
-    }
-  }, [status]);
-
-  const handleControl = useCallback(async (action: string) => {
-    try {
-      await controlPlayback(action);
-    } catch (e) {
-      console.error("Playback control failed:", e);
-    }
-    // Quick re-poll after action
-    setTimeout(async () => {
-      try {
-        const s = await fetchStatus();
-        setStatus(s);
-      } catch (e) {
-        console.error("Re-poll failed:", e);
-      }
-    }, 500);
-  }, []);
-
-  const handleVolumeChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = Number(e.target.value);
-    setLocalVolume(val);
-    volumeDragging.current = true;
-    if (volumeTimeoutRef.current) clearTimeout(volumeTimeoutRef.current);
-    volumeTimeoutRef.current = setTimeout(async () => {
-      await setVolume(val);
-      volumeDragging.current = false;
-    }, 300);
-  }, []);
-
-  const track = status?.track;
-  const isPlaying = status?.is_playing ?? false;
-  const durationMs = track?.duration_ms ?? 0;
-  const currentMs = anchorRef.current
-    ? anchorRef.current.positionMs + (isPlaying ? Date.now() - anchorRef.current.startTime : 0)
-    : 0;
+  const currentId = status?.track?.track_id;
+  const playback = useMemo(() => ({ currentId, pending, start }), [currentId, pending, start]);
 
   return (
-    <div className="h-screen overflow-hidden bg-neutral-950 text-white flex flex-col items-center justify-center p-4 relative">
-      {/* Hamburger menu */}
-      <button
-        onClick={() => setSidebarOpen(true)}
-        className="absolute top-4 left-4 text-neutral-400 hover:text-white transition-colors p-2"
-      >
-        <FaBars size={20} />
-      </button>
-      {/* Search button */}
-      <button
-        onClick={() => setSearchOpen(true)}
-        className="absolute top-4 right-4 text-neutral-400 hover:text-white transition-colors p-2"
-      >
-        <FaSearch size={18} />
-      </button>
-      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
-      <SearchOverlay open={searchOpen} onClose={() => setSearchOpen(false)} />
-
-      {/* Album art */}
-      <div className="shrink-0">
-        {track?.artwork_url ? (
-          <img
-            src={track.artwork_url}
-            alt="Album art"
-            className="w-48 h-48 rounded-2xl shadow-2xl object-cover"
-          />
-        ) : (
-          <div className="w-48 h-48 rounded-2xl bg-neutral-800 flex items-center justify-center">
-            <FaPlay className="text-neutral-600 text-4xl" />
-          </div>
-        )}
-      </div>
-
-      {/* Track info */}
-      <div className="text-center mt-5 shrink-0 w-full max-w-md px-4">
-        <h1 className="text-xl font-bold truncate">
-          {track?.name ?? "Not Playing"}
-        </h1>
-        <p className="text-neutral-400 truncate">
-          {track ? `${track.artist} — ${track.album}` : "Waiting for playback..."}
-        </p>
-      </div>
-
-      {/* Progress bar */}
-      <div className="w-full max-w-md px-4 mt-5 shrink-0">
-        <div className="w-full bg-neutral-800 rounded-full h-1.5 overflow-hidden">
-          <div
-            className="bg-green-500 h-full rounded-full transition-[width] duration-200"
-            style={{ width: `${progress * 100}%` }}
-          />
-        </div>
-        <div className="flex justify-between text-xs text-neutral-500 mt-1">
-          <span>{formatMs(Math.min(currentMs, durationMs))}</span>
-          <span>{durationMs > 0 ? formatMs(durationMs) : "--:--"}</span>
-        </div>
-      </div>
-
-      {/* Playback controls */}
-      <div className="flex items-center justify-center gap-8 mt-5 shrink-0">
-        <button
-          onClick={() => handleControl("previous")}
-          className="text-neutral-400 hover:text-white transition-colors p-3"
-        >
-          <FaStepBackward size={22} />
-        </button>
-        <button
-          onClick={() => handleControl(isPlaying ? "pause" : "play")}
-          className="bg-white text-black rounded-full p-4 hover:scale-105 transition-transform"
-        >
-          {isPlaying ? <FaPause size={24} /> : <FaPlay size={24} className="ml-0.5" />}
-        </button>
-        <button
-          onClick={() => handleControl("next")}
-          className="text-neutral-400 hover:text-white transition-colors p-3"
-        >
-          <FaStepForward size={22} />
-        </button>
-      </div>
-
-      {/* Volume slider */}
-      <div className="flex items-center gap-3 mt-5 w-full max-w-md px-4 shrink-0">
-        <FaVolumeUp className="text-neutral-500 shrink-0" />
-        <input
-          type="range"
-          min={0}
-          max={100}
-          value={localVolume}
-          onChange={handleVolumeChange}
-          className="w-full h-1.5 bg-neutral-800 rounded-full appearance-none cursor-pointer accent-green-500"
+    <PlaybackContext.Provider value={playback}>
+      <div className="stage">
+        <Player
+          status={status}
+          onToggle={toggle}
+          onSkip={(to) => run(control(to))}
+          onVolume={(value) => run(setVolume(value))}
         />
-        <span className="text-neutral-500 text-sm w-8 text-right">{localVolume}</span>
+        <Library
+          authenticated={status?.authenticated ?? true}
+          notice={isReachable ? status && noticeFor(status) : UNREACHABLE}
+        />
       </div>
-
-      {/* Error banner */}
-      {error && (
-        <div className="mt-4 px-4 py-2 bg-red-900/60 text-red-200 text-xs rounded-lg shrink-0">
-          {error}
-        </div>
-      )}
-
-      {/* Status bar */}
-      <div className="mt-4 text-center text-xs text-neutral-600 shrink-0">
-        {status?.librespot_running ? "Spotify Connect active" : "Spotify Connect inactive"}
-        {status?.authenticated ? "" : " · Not authenticated"}
+      <div role="status" className="pointer-events-none fixed inset-x-0 bottom-6 z-20 grid place-items-center px-6">
+        {message && <p className="max-w-lg rounded bg-ink px-5 py-3 font-semibold text-room">{message}</p>}
       </div>
-    </div>
+    </PlaybackContext.Provider>
   );
 }

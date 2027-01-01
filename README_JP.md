@@ -10,11 +10,11 @@
 
 ## 機能
 
-- **Spotify Connect** — [librespot](https://github.com/librespot-org/librespot) により Steam Deck を Spotify Connect デバイスとして利用可能
+- **Spotify Connect** — Steam Deck を Spotify Connect デバイスとして利用可能。再生には [librespot](https://github.com/librespot-org/librespot) または Spotify 公式の [Soloist](https://developer.spotify.com/documentation/soloist) を使用
 - **再生コントロール** — クイックアクセスパネルから再生/一時停止、スキップ、前の曲、音量を操作
 - **デバイス管理** — Spotify Connect デバイスの一覧表示と再生先の切り替え
 - **デバイス名のカスタマイズ** — Spotify Connect の表示名を設定、またはシステムのホスト名を使用
-- **Web ダッシュボード** — Steam ブラウザ上でフル機能の再生 UI とライブラリ閲覧
+- **Web ダッシュボード** — Steam ブラウザの 1 画面に、再生中の曲、ライブラリ全体、Spotify 検索を表示
 - **OAuth (PKCE)** — QR コードによる安全な Spotify ログイン、サーバー不要
 
 ## スクリーンショット
@@ -57,9 +57,19 @@ curl -fsSL https://deckify.advinn.co/uninstall.sh | sh -s -- --purge
 
 プラグインを削除済みの場合も、`--purge` でローカルの Deckify データを削除できます。どちらのモードも、アンインストール時に Decky Loader を一時停止して再起動します。
 
+## 音が出ない、曲が次々にスキップされる
+
+Spotify が librespot への音楽の提供を拒否するアカウントが増えています。その場合、曲は無音のままになるか、次々にスキップされます。librespot の更新や設定の変更では解決できません。Deckify はスキップを止めて通知し、代わりに Spotify 公式プレーヤーの Soloist で再生できます：
+
+1. Deckify の通知の下にある **Set up Soloist** を選択するか、**This device → Player** で **Soloist** を選択し（いつでも可能）、QR コードをスキャンします。
+2. スマートフォンに表示されたリンクから Soloist API key を生成し（Spotify Premium が必要）、ページに貼り付けて保存します。この key は本人専用で、Deck にのみ保存されます。
+3. Deckify が Spotify から Soloist をダウンロードします。残り 1 ステップと表示されたら、同じ Wi-Fi に接続したスマートフォンの Spotify で何か再生し、デバイスボタンをタップして Deck を選択します。
+
+Soloist の各ビルドの有効期間は 90 日で、期限が切れると Deckify が新しいビルドを自動でダウンロードします。元に戻すには、**Player** で **librespot** を選択してください。
+
 ## デバイス名
 
-Deckify の **Settings → Device name** に Spotify Connect の表示名を入力し、**Save** を選択してください。Spotify Connect サービスが実行中の場合は、**Restart Now** で変更を適用します。空欄で保存すると、システムのホスト名を使用します。
+Deckify の **This device → Device name** に Spotify Connect の表示名を入力し、**Save device name** を選択してください。Spotify Connect がオンの場合は、**Restart Spotify Connect** で変更を適用します。空欄で保存すると、システムのホスト名を使用します。
 
 ## Spotify アカウント設定
 
@@ -68,12 +78,12 @@ Deckify の **Settings → Device name** に Spotify Connect の表示名を入�
 1. 以下の設定で新しいアプリを作成：
    - **App name:** `Deckify`
    - **App description:** `Deckify`
-   - **Redirect URI:** Deckify の Spotify ログイン画面に表示される URI をそのまま登録してください（ホスト名が小文字の `steamdeck` なら `https://steamdeck.local:39281/callback`）
+   - **Redirect URI:** Deckify で **Connect Spotify** を選択して QR コードをスキャンし、表示される URI をそのまま登録してください（ホスト名が小文字の `steamdeck` なら `https://steamdeck.local:39281/callback`）
    - **Web API** にチェック
 
    ![Create App](assets/createApp.png)
 
-2. **Client ID** をコピーし、プラグインの Spotify ログインフローで入力
+2. **Client ID** をコピーし、同じページに貼り付け
 3. QR コードをスキャンする際、ブラウザが証明書のセキュリティ警告を表示する場合があります。これは正常です（ローカル HTTPS の自己署名証明書）。そのまま続行してください。
 4. Redirect URI はホスト名の大文字・小文字も含めて完全に一致する必要があります。ホスト名を変更していない場合も、ログイン画面に表示される URI を使用してください。
 
@@ -113,6 +123,7 @@ pnpm run lint
 ## 謝辞
 
 - [librespot](https://github.com/librespot-org/librespot) (MIT) — オープンソース Spotify クライアントライブラリ
+- [Archivo](https://github.com/Omnibus-Type/Archivo) (OFL-1.1) — ダッシュボードの書体
 - [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) — Steam Deck プラグインフレームワーク
 - [@decky/ui](https://github.com/SteamDeckHomebrew/decky-frontend-lib) — Steam ネイティブ React コンポーネント
 
