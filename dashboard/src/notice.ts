@@ -10,7 +10,9 @@ export function noticeFor({ engine }: Status): string | null {
     case "installing":
       return "Installing Soloist. This can take a minute.";
     case "pairing":
-      return `One step left: open Spotify on your phone on the same Wi-Fi, play something, tap the devices button and choose ${engine.device_name}.`;
+      return engine.engine === "soloist"
+        ? `One step left: open Spotify on your phone on the same Wi-Fi, play something, tap the devices button and choose ${engine.device_name}.`
+        : "This device is not connected to Spotify yet. Choose Connect this device in the Deckify panel.";
     case "refused":
       return "Spotify does not send this account's music to librespot. Set up Soloist in the Deckify panel to get sound.";
     case "failed":

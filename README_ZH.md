@@ -86,6 +86,7 @@ curl -fsSL https://deckify.advinn.co/uninstall.sh | sh -s -- --purge
 2. 复制 **Client ID**，粘贴到同一页面中
 3. 扫描二维码时，浏览器可能会显示证书安全警告——这是正常现象（本地 HTTPS 使用自签名证书），点击继续访问即可
 4. Redirect URI 必须完全一致，包括主机名大小写。即使你没有修改主机名，也请以登录页面显示的地址为准。
+5. 在最后一页选择 **Connect your Deck** 并允许连接，之后你的 Deck 就能播放音乐，并出现在 Spotify 的设备列表中。如果想稍后再做，在 Deckify 中选择 **Connect this device** 并扫描二维码即可。这一步手机可以使用任何网络。
 
 ## 开发
 

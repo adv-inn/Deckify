@@ -21,8 +21,12 @@ interface EngineProps {
   onSetUpSoloist: () => void;
 }
 
+interface EngineNoticeProps extends EngineProps {
+  onPair: () => void;
+}
+
 /** What keeps this device from playing music, with the way out of it. */
-export function EngineNotice({ engine, onSetUpSoloist }: EngineProps) {
+export function EngineNotice({ engine, onSetUpSoloist, onPair }: EngineNoticeProps) {
   const name = engine.device_name;
   switch (engine.state) {
     case "offline":
@@ -30,11 +34,18 @@ export function EngineNotice({ engine, onSetUpSoloist }: EngineProps) {
     case "installing":
       return <TextRow title="Installing Soloist">This can take a minute. You can close this menu.</TextRow>;
     case "pairing":
-      return (
+      return engine.engine === "soloist" ? (
         <TextRow title="One step left">
-          Open Spotify on your phone on the same Wi-Fi, play something, tap the devices button and choose {name}.
-          {engine.engine === "soloist" && " If that does not work, replace the Soloist key below."}
+          Open Spotify on your phone on the same Wi-Fi, play something, tap the devices button and choose {name}. If
+          that does not work, replace the Soloist key below.
         </TextRow>
+      ) : (
+        <>
+          <TextRow title="Play your music on this device">
+            Allow it once on your phone. Spotify then lists this device as {name}.
+          </TextRow>
+          <ActionRow onClick={onPair}>Connect this device</ActionRow>
+        </>
       );
     case "refused":
       return (

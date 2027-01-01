@@ -61,6 +61,7 @@ export const changeSetting = callable<[keyof Settings, string | number], Result 
 
 export const startLogin = callable<[], Result & { landing_url?: string }>("start_oauth");
 export const startSoloistSetup = callable<[], Result & { landing_url?: string }>("start_soloist_setup");
+export const startPairing = callable<[], Result & { landing_url?: string }>("start_pairing");
 export const cancelSetup = callable<[], Result>("cancel_setup");
 
 export const controlPlayback = callable<["play" | "pause" | "next" | "previous"], Result>("control_playback");

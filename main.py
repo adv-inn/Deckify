@@ -62,6 +62,9 @@ PULSE_SERVER = f"unix:{USER_RUNTIME_DIR}/pulse/native"
 
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_DEVICE_CODE_URL = "https://accounts.spotify.com/oauth2/device/authorize"
+# librespot's own client ID, that of Spotify's desktop app. Spotify refuses librespot logins from other apps.
+LIBRESPOT_CLIENT_ID = "65b708073fc0480ea92a077233ca87bd"
 SPOTIFY_API_BASE = "https://api.spotify.com/v1"
 SPOTIFY_SCOPES = "user-read-currently-playing user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative user-library-read user-follow-read"
 CURRENT_SCOPES_VERSION = 4
@@ -91,7 +94,7 @@ a { color: #13de9a }
 code, input { display: block; width: 100%; margin-top: .5rem; padding: .875rem; border: 0; border-radius: 4px; font: inherit }
 code { background: #06271c; font-size: 14px; overflow-wrap: anywhere; -webkit-user-select: all; user-select: all }
 input { background: #eafbf3; color: #06271c }
-button { width: 100%; padding: 1rem; border: 0; border-radius: 4px; background: #13de9a; color: #06271c; font: inherit; font-weight: 700 }
+button, .button { display: block; width: 100%; padding: 1rem; border: 0; border-radius: 4px; background: #13de9a; color: #06271c; font: inherit; font-weight: 700; text-align: center; text-decoration: none }
 :focus-visible { outline: 3px solid #fff; outline-offset: 2px }
 .error { padding: .875rem; border-radius: 4px; background: #ffdcd5; color: #5c1206 }
 """
@@ -265,10 +268,10 @@ def _generate_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _spotify_token_request(params: dict) -> dict:
+def _spotify_token_request(params: dict, url: str = SPOTIFY_TOKEN_URL) -> dict:
     data = urllib.parse.urlencode(params).encode("utf-8")
     req = urllib.request.Request(
-        SPOTIFY_TOKEN_URL, data=data,
+        url, data=data,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
     with urllib.request.urlopen(req, timeout=10, context=_API_SSL_CTX) as resp:
@@ -441,6 +444,8 @@ class Plugin:
     _token_retry_at: float = 0
     _user_id: str | None = None
     _setup_task: asyncio.Task | None = None
+    _pairing_task: asyncio.Task | None = None
+    _login_token: str | None = None  # signs librespot in until it has stored its own login
     # Playback poll state
     _poll_play_state: str | None = None   # "playing" | "paused" | None
     _poll_track_id: str | None = None
@@ -471,6 +476,7 @@ class Plugin:
         decky.logger.info("Deckify unloading")
         if self._setup_task:
             self._setup_task.cancel()
+        self._cancel_pairing()
         await self.stop_engine()
         await self._stop_dashboard()
         await self._stop_setup_server()
@@ -518,6 +524,7 @@ class Plugin:
             return {"ok": False, "error": f"Unknown engine: {engine}"}
         if engine == "soloist" and not _soloist_ready():
             return {"ok": False, "error": "Set up Soloist first"}
+        await self.cancel_setup()
         await self.stop_engine()
         self._settings["engine"] = engine
         _save_settings(self._settings)
@@ -613,10 +620,10 @@ class Plugin:
         return devices[0]["id"] if devices else None
 
     def _no_device_error(self) -> dict:
-        return {"ok": False, "error": (
-            "No device to play on. Open Spotify on your phone, tap the devices button "
-            f"and choose {self._device_name()}."
-        )}
+        way_out = f"Open Spotify on your phone, tap the devices button and choose {self._device_name()}."
+        if self._engine == "librespot" and self._engine_state == "pairing":
+            way_out = "Choose Connect this device in the Deckify panel."
+        return {"ok": False, "error": f"No device to play on. {way_out}"}
 
     async def set_volume(self, volume_percent: int) -> dict:
         token = await self._ensure_token()
@@ -936,13 +943,67 @@ class Plugin:
     async def start_soloist_setup(self) -> dict:
         return await self._start_setup_server("/soloist")
 
+    async def start_pairing(self) -> dict:
+        """Return the address where the user allows librespot to play on their account.
+
+        Choosing this device in the Spotify app does the same, but only if the app finds it on the network.
+        """
+        self._cancel_pairing()
+        try:
+            request = await _exec(
+                _spotify_token_request, {"client_id": LIBRESPOT_CLIENT_ID, "scope": "streaming"}, SPOTIFY_DEVICE_CODE_URL,
+            )
+        except Exception as e:
+            decky.logger.error("Pairing did not start: %s", e)
+            return {"ok": False, "error": f"Spotify did not answer: {e}"}
+        self._pairing_task = asyncio.create_task(self._pair(request))
+        return {"ok": True, "landing_url": request["verification_uri_complete"]}
+
+    async def _pair(self, request: dict):
+        """Sign librespot in once the user has allowed it."""
+        token = await self._wait_for_approval(request)
+        if token:
+            decky.logger.info("Pairing approved")
+            await self.stop_engine()
+            self._login_token = token
+            await self.start_engine()
+        await decky.emit("pairing_ended")
+
+    async def _wait_for_approval(self, request: dict) -> str | None:
+        """Keep asking at the pace Spotify demands. None means declined, expired or no longer needed."""
+        interval, expires_at = request.get("interval", 5), time.time() + request["expires_in"]
+        while time.time() < expires_at and self._engine_state != "ready":
+            await asyncio.sleep(interval)
+            try:
+                answer = await _exec(_spotify_token_request, {
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "client_id": LIBRESPOT_CLIENT_ID,
+                    "device_code": request["device_code"],
+                })
+                return answer["access_token"]
+            except urllib.error.HTTPError as e:
+                error = e.read()
+                if b"access_denied" in error:
+                    break
+                if b"slow_down" in error:
+                    interval += 5
+            except OSError as e:
+                decky.logger.warning("Asking for the approval failed: %s", e)
+        return None
+
+    def _cancel_pairing(self):
+        self._login_token = None
+        if self._pairing_task:
+            self._pairing_task.cancel()
+
     async def cancel_setup(self) -> dict:
+        self._cancel_pairing()
         await self._stop_setup_server()
         return {"ok": True}
 
     async def _start_setup_server(self, path: str) -> dict:
         """Serve the phone pages on the local network and return the address to scan."""
-        await self._stop_setup_server()
+        await self.cancel_setup()
 
         ssl_ctx, ssl_err = _ensure_ssl_cert()
         if not ssl_ctx:
@@ -1267,6 +1328,8 @@ class Plugin:
         cmd = _engine_command(self._engine, self._device_name(), self._settings.get("bitrate", 320))
         decky.logger.info("Starting %s", " ".join(cmd))
         env = {**os.environ, "PULSE_SERVER": PULSE_SERVER, "XDG_RUNTIME_DIR": USER_RUNTIME_DIR}
+        if self._login_token:  # not as an argument, those are visible to every process
+            env["LIBRESPOT_ACCESS_TOKEN"] = self._login_token
         with open(ENGINE_LOG_FILE, "wb") as log:
             self._process = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         self._pa_volume_boosted = False
@@ -1292,6 +1355,9 @@ class Plugin:
             if _audio_refused():
                 raise AudioRefused
             paired = os.path.isfile(LIBRESPOT_CREDENTIALS)
+            if self._login_token and not paired:
+                return  # still signing in
+            self._login_token = None
             if not self._pa_volume_boosted:
                 await self._boost_pa_volume()
         await self._set_engine_state("ready" if paired else "pairing")
@@ -1299,6 +1365,7 @@ class Plugin:
     def _forget_login(self):
         """Drop a login that Spotify no longer accepts, so that this device can be connected again."""
         decky.logger.warning("Spotify refused librespot's login")
+        self._login_token = None
         if os.path.isfile(LIBRESPOT_CREDENTIALS):
             os.remove(LIBRESPOT_CREDENTIALS)
 
@@ -1433,10 +1500,10 @@ class Plugin:
         await decky.emit("oauth_complete", {"authenticated": True})
         decky.logger.info("OAuth complete, tokens saved")
 
-        next_step = "You can close this page and go back to your Deck."
+        next_step = "<p>You can close this page and go back to your Deck.</p>"
         if self._engine_state == "pairing":
-            next_step = f"One step left. {self._pairing_steps()}"
-        await self._send_page(writer, 200, "Spotify is connected", f"<p>{next_step}</p>")
+            next_step = await self._pairing_step()
+        await self._send_page(writer, 200, "Spotify is connected", next_step)
         await self._stop_setup_server()
 
     async def _handle_soloist_key(self, form: str, writer: asyncio.StreamWriter):
@@ -1449,11 +1516,21 @@ class Plugin:
         await self._send_page(writer, 200, "Key saved", f"""
 <ol>
 <li>Your Deck is now downloading Soloist from Spotify. This can take a minute.</li>
-<li>{self._pairing_steps()}</li>
+<li>{self._choose_in_spotify()}</li>
 </ol>""")
         await self._stop_setup_server()
 
-    def _pairing_steps(self) -> str:
+    async def _pairing_step(self) -> str:
+        """Soloist can only be paired from the Spotify app. For librespot, an approval in the browser is enough."""
+        pairing = {"ok": False} if self._engine == "soloist" else await self.start_pairing()
+        if not pairing["ok"]:
+            return f"<p>One step left. {self._choose_in_spotify()}</p>"
+        return (
+            "<p>One step left: allow your Deck to play music too.</p>"
+            f'<p><a class="button" href="{escape(pairing["landing_url"])}">Connect your Deck</a></p>'
+        )
+
+    def _choose_in_spotify(self) -> str:
         return (
             "Open the Spotify app on the same Wi-Fi as your Deck, play something, tap the devices button "
             f"and choose <strong>{escape(self._device_name())}</strong>."

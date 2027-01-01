@@ -11,6 +11,7 @@ import {
   transferPlayback,
   useBackendEvent,
   type Device,
+  type Engine,
   type PlaybackEvent,
   type Track,
 } from "./backend";
@@ -84,6 +85,9 @@ function DevicePicker() {
     return () => clearInterval(timer);
   }, [isVisible, refresh]);
   useBackendEvent("device_changed", refresh);
+  useBackendEvent<Engine>("engine_status", ({ state }) => {
+    if (isVisible && state === "ready") setTimeout(refresh, 1000); // Spotify lists this device a moment later
+  });
 
   return (
     <DropdownItem

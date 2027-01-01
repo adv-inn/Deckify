@@ -86,6 +86,7 @@ Each user must register a Spotify App at [developer.spotify.com](https://develop
 2. Copy the **Client ID** and paste it on the same page
 3. When scanning the QR code, your browser may show a certificate security warning — this is expected (self-signed cert for local HTTPS). Proceed to continue.
 4. The redirect URI must match exactly, including hostname capitalization. Use the URI shown on the login page even if you did not change your hostname.
+5. On the last page, select **Connect your Deck** and allow it. Your Deck can then play music and appears in Spotify's device list. To do this later, select **Connect this device** in Deckify and scan the QR code. Your phone can use any network for this step.
 
 ## Development
 

@@ -69,6 +69,8 @@ class PlayTests(PlaybackCase):
             result = await start()
             self.assertFalse(result["ok"])
             self.assertIn("choose Living Room", result["error"])
+        self.plugin._engine_state = "pairing"  # librespot can do without the Spotify app
+        self.assertIn("Choose Connect this device", (await self.play())["error"])
 
     async def test_resume_moves_playback_to_this_device(self):
         self.responses = {"me/player/play": 404, "me/player/devices": {"devices": [DECK]}}

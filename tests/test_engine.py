@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.error import HTTPError, URLError
 
 from test_token_refresh import main
 
@@ -86,10 +87,12 @@ class SupervisionTests(EngineCase):
 
     async def test_a_refused_login_is_dropped_so_that_the_device_can_be_connected_again(self):
         Path(main.ENGINE_LOG_FILE).write_bytes(b"Permission denied { Login failed with reason: Bad credentials }\n")
+        self.plugin._login_token = "refused-too"
         self.watch.side_effect = [1, main.AudioRefused]
         await self.plugin._run_engine()
         self.assertEqual(self.spawn.call_count, 2)
         self.assertFalse(Path(main.LIBRESPOT_CREDENTIALS).exists())
+        self.assertIsNone(self.plugin._login_token)
 
     async def test_waking_up_restarts_without_counting_as_a_crash(self):
         self.watch.side_effect = [None] * 10 + [main.AudioRefused]
@@ -153,6 +156,110 @@ class WatchTests(EngineCase):
                 await self.plugin._check_engine()
                 self.assertEqual(self.plugin._engine_state, expected)
         self.assertEqual(ctl.await_count, 3)
+
+
+class PairingTests(EngineCase):
+    """Allowing librespot to play from any browser, without the Spotify app finding this device."""
+
+    def setUp(self):
+        super().setUp()
+        self.plugin._engine_state = "pairing"
+        self.answers, self.pauses = [], []
+        self.ask = self.enterContext(patch.object(main, "_spotify_token_request", side_effect=self.spotify))
+        self.start = self.enterContext(patch.object(self.plugin, "start_engine", AsyncMock()))
+        self.stop = self.enterContext(patch.object(self.plugin, "stop_engine", AsyncMock()))
+        real_sleep = asyncio.sleep
+
+        async def sleep(seconds):
+            self.pauses.append(seconds)
+            await real_sleep(0)
+
+        self.enterContext(patch.object(main.asyncio, "sleep", sleep))
+
+    def spotify(self, _params, url=main.SPOTIFY_TOKEN_URL):
+        if url == main.SPOTIFY_DEVICE_CODE_URL:
+            return {"device_code": "d", "verification_uri_complete": "https://spotify.com/pair?code=ABC",
+                    "expires_in": 3599, "interval": 5}
+        answer = self.answers.pop(0) if self.answers else "authorization_pending"
+        if isinstance(answer, str):
+            raise HTTPError(url, 400, "Bad Request", {}, io.BytesIO(f'{{"error":"{answer}"}}'.encode()))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def ended(self):
+        return [call.args[0] for call in self.emit.await_args_list].count("pairing_ended")
+
+    async def test_an_approval_signs_librespot_in(self):
+        self.answers = ["authorization_pending", URLError("offline"), "slow_down", {"access_token": "secret"}]
+        result = await self.plugin.start_pairing()
+        self.assertEqual(result, {"ok": True, "landing_url": "https://spotify.com/pair?code=ABC"})
+        await self.plugin._pairing_task
+        self.assertEqual(self.pauses, [5, 5, 5, 10])
+        self.assertEqual(self.plugin._login_token, "secret")
+        self.stop.assert_awaited_once()
+        self.start.assert_awaited_once()
+        self.assertEqual(self.ended(), 1)
+
+    async def wait_in_vain(self):
+        await self.plugin.start_pairing()
+        await asyncio.wait_for(self.plugin._pairing_task, 1)
+        self.assertEqual(self.ended(), 1)
+        self.start.assert_not_awaited()
+        self.assertIsNone(self.plugin._login_token)
+
+    async def test_declining_ends_the_wait(self):
+        self.answers = ["authorization_pending", "access_denied"]
+        await self.wait_in_vain()
+        self.assertEqual(self.pauses, [5, 5])
+
+    async def test_an_expired_code_ends_the_wait(self):
+        with patch.object(main, "time", SimpleNamespace(time=Mock(side_effect=[0, 1, 3600]))):
+            await self.wait_in_vain()
+
+    async def test_connecting_in_the_spotify_app_ends_the_wait(self):
+        async def connect_in_the_app(_seconds):
+            self.plugin._engine_state = "ready"
+
+        with patch.object(main.asyncio, "sleep", connect_in_the_app):
+            await self.wait_in_vain()
+
+    async def test_everything_else_the_user_starts_ends_the_wait(self):
+        with patch.object(main, "_ensure_ssl_cert", return_value=(None, "no certificate")):
+            for action in (self.plugin.cancel_setup, self.plugin.start_oauth, self.plugin.start_soloist_setup,
+                           self.plugin.start_pairing, lambda: self.plugin.use_engine("librespot"), self.plugin._unload):
+                await self.plugin.start_pairing()
+                task = self.plugin._pairing_task
+                await action()
+                await asyncio.wait({task}, timeout=1)
+                self.assertTrue(task.cancelled())
+        self.assertEqual(self.ended(), 0)
+
+    async def test_an_unreachable_spotify_is_reported(self):
+        self.ask.side_effect = URLError("offline")
+        result = await self.plugin.start_pairing()
+        self.assertFalse(result["ok"])
+        self.assertIn("offline", result["error"])
+        self.assertIsNone(self.plugin._pairing_task)
+
+    def test_the_login_reaches_librespot_without_appearing_in_its_arguments_or_the_log(self):
+        main.decky.logger.reset_mock()
+        self.plugin._login_token = "secret"
+        with patch.object(main.subprocess, "Popen", return_value=Mock(pid=1)) as popen:
+            self.plugin._spawn_engine()
+        self.assertEqual(popen.call_args.kwargs["env"]["LIBRESPOT_ACCESS_TOKEN"], "secret")
+        self.assertNotIn("secret", f"{popen.call_args.args} {main.decky.logger.mock_calls}")
+
+    async def test_librespot_does_not_count_as_unpaired_while_it_signs_in(self):
+        Path(main.ENGINE_LOG_FILE).write_bytes(b"")
+        self.plugin._engine_state, self.plugin._login_token = "starting", "secret"
+        with patch.object(self.plugin, "_boost_pa_volume", AsyncMock()):
+            await self.plugin._check_engine()
+            self.assertEqual(self.plugin._engine_state, "starting")
+            Path(main.LIBRESPOT_CREDENTIALS).write_text("{}")
+            await self.plugin._check_engine()
+        self.assertEqual(self.plugin._engine_state, "ready")
+        self.assertIsNone(self.plugin._login_token)
 
 
 class SoloistSetupTests(EngineCase):
