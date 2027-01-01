@@ -50,6 +50,15 @@ jobs:
           node-version: 20
           cache: pnpm
 
+      # The dashboard announces a release until the installed version matches it
+      - name: Check that package.json matches the tag
+        run: |
+          VERSION="v$(node -p 'require("./package.json").version')"
+          if [ "$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::package.json says $VERSION, but the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+
       - run: pnpm install
       - run: pnpm run build
 
