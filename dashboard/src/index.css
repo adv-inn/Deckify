@@ -1,8 +1,224 @@
 @import "tailwindcss";
+@import "@fontsource-variable/archivo";
 
-html, body, #root {
-  margin: 0;
-  padding: 0;
+/* Registered, so that they fade when the cover changes */
+@property --room { syntax: "<color>"; inherits: true; initial-value: #04291b; }
+@property --slab { syntax: "<color>"; inherits: true; initial-value: #04291b; }
+@property --fill { syntax: "<color>"; inherits: true; initial-value: #04291b; }
+@property --ink { syntax: "<color>"; inherits: true; initial-value: #fff; }
+@property --ink-soft { syntax: "<color>"; inherits: true; initial-value: #fff; }
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #fff; }
+
+/* tone.ts takes hue and chroma from the cover. The lightness is fixed here,
+   which keeps text at a contrast of 4.6:1 or better on every cover. */
+:root {
+  --hue: 160;
+  --chroma: 0.13;
+  --room: oklch(0.27 calc(var(--chroma) * 0.6) var(--hue));
+  --slab: oklch(0.38 calc(var(--chroma) * 0.8) var(--hue));
+  --fill: oklch(0.51 var(--chroma) var(--hue));
+  --ink: oklch(0.97 calc(var(--chroma) * 0.08) var(--hue));
+  --ink-soft: oklch(0.82 calc(var(--chroma) * 0.25) var(--hue));
+  --accent: oklch(0.86 var(--chroma) var(--hue));
+  transition-property: --room, --slab, --fill, --ink, --ink-soft, --accent;
+  transition-duration: 700ms;
+
+  color-scheme: dark;
+  scrollbar-color: var(--slab) transparent;
+  scrollbar-gutter: stable;
+  background: var(--room);
+  color: var(--ink);
+}
+
+@theme inline {
+  --color-room: var(--room);
+  --color-slab: var(--slab);
+  --color-fill: var(--fill);
+  --color-ink: var(--ink);
+  --color-ink-soft: var(--ink-soft);
+  --color-accent: var(--accent);
+  --font-sans: "Archivo Variable", system-ui, sans-serif;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* Player on the left, library on the right. The cover takes the height
+   that the panel (124px), the controls (64px) and the margins leave. */
+.stage {
+  --cover: clamp(200px, min(38vw - 40px, 100dvh - 252px), 720px);
+  display: grid;
+  grid-template-columns: calc(var(--cover) + 40px) minmax(0, 1fr);
+}
+
+.player {
+  position: sticky;
+  top: 0;
+  display: grid;
+  grid-template-rows: var(--cover) minmax(124px, 1fr) 64px;
+  gap: 12px;
+  height: 100dvh;
+  padding: 20px;
+}
+
+.cover {
+  width: 100%;
   height: 100%;
+}
+
+@media (max-width: 719px) {
+  .stage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .player {
+    position: static;
+    grid-template: 124px 64px / 124px minmax(0, 1fr);
+    height: auto;
+    padding: 20px 28px 8px;
+  }
+
+  .controls {
+    grid-column: 1 / -1;
+  }
+}
+
+.now-playing {
+  container-type: size;
+}
+
+.now-playing-text {
+  font-size: clamp(1rem, 4cqi, 1.5rem);
+  line-height: 1.25;
+}
+
+/* A line that does not fit wraps into a second column, out of sight */
+.track-lines {
+  display: flex;
+  flex-flow: column wrap;
   overflow: hidden;
+}
+
+.track-lines > * {
+  width: 100%;
+}
+
+.track-name {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 1.5em;
+  line-height: 1.15;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.volume {
+  height: 44px;
+  appearance: none;
+  background: none;
+  cursor: pointer;
+}
+
+.volume:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.volume::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--ink) var(--value), var(--slab) var(--value));
+}
+
+.volume::-webkit-slider-thumb {
+  width: 22px;
+  height: 22px;
+  margin-top: -8px;
+  appearance: none;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.tab {
+  border-bottom: 3px solid transparent;
+  color: var(--ink-soft);
+}
+
+.tab:hover {
+  color: var(--ink);
+}
+
+.tab[aria-current] {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+/* Shrinks to its icon when the tabs need the room, and opens while in use */
+.search {
+  container-type: inline-size;
+  min-width: 44px;
+  max-width: 24rem;
+  margin-left: auto;
+}
+
+.search:focus-within,
+.search:has(input:not(:placeholder-shown)) {
+  min-width: 200px;
+}
+
+@container (max-width: 100px) {
+  .search ::placeholder {
+    color: transparent;
+  }
+}
+
+.strip {
+  scrollbar-width: none;
+}
+
+.press {
+  transition: transform 120ms;
+}
+
+.press:active {
+  transform: scale(0.97);
+}
+
+.row-slot {
+  content-visibility: auto;
+  contain-intrinsic-height: auto 60px;
+}
+
+.row:hover,
+.row[aria-current] {
+  background: var(--slab);
+}
+
+.row[aria-current] .row-name {
+  color: var(--accent);
+}
+
+.row[aria-busy],
+.placeholder {
+  animation: pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes pulse {
+  to {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  :root {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
+  }
 }

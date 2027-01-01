@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
 from test_token_refresh import main
 
@@ -45,7 +45,7 @@ class DeviceNameTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(plugin._settings, {"device_name": "Living Room"})
         self.assertFalse(self.settings_file.exists())
 
-    async def test_start_uses_current_hostname_or_explicit_name(self):
+    def test_start_uses_current_hostname_or_explicit_name(self):
         for saved_name, hostname, expected in [
             ("", "steammachine", "steammachine"),
             ("", "SteamDeck", "SteamDeck"),
@@ -54,16 +54,13 @@ class DeviceNameTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=saved_name, hostname=hostname):
                 plugin = main.Plugin()
                 plugin._settings = {**main.DEFAULT_SETTINGS, "device_name": saved_name}
-                process = Mock(pid=123)
                 with patch.object(main.socket, "gethostname", return_value=hostname), \
                         patch.object(main, "CACHE_DIR", self.directory), \
-                        patch.object(main.os.path, "isfile", return_value=True), \
-                        patch.object(main.subprocess, "Popen", return_value=process) as popen, \
-                        patch.object(plugin, "_kill_stale_librespot"), \
-                        patch.object(plugin, "_write_pid"), \
-                        patch.object(plugin, "_start_monitor"), \
-                        patch.object(main.decky, "emit", new=AsyncMock()):
-                    self.assertTrue((await plugin.start_librespot())["ok"])
+                        patch.object(main, "ENGINE_LOG_FILE", f"{self.directory}/engine.log"), \
+                        patch.object(main, "ENGINE_PID_FILE", f"{self.directory}/engine.pid"), \
+                        patch.object(main.subprocess, "Popen") as popen:
+                    popen.return_value.pid = 123
+                    plugin._spawn_engine()
                 command = popen.call_args.args[0]
                 self.assertEqual(command[command.index("--name") + 1], expected)
 
